@@ -2,10 +2,19 @@
 
 Evidence for the `csp-1.11.10-dpi96-v1` profile: CLIP STUDIO PAINT 1.11.10.0 at window DPI 96, on Windows 11 with a French display language. Newest first.
 
-## 2026-10-25: first full install on the owner machine
+## 2026-12-04: hidden-desktop backend and the bindings pin
+
+- Unit suite on Python 3.14.6: 139 tests, all pass, including the new shortcut-binding, settings-guard, posted-input, and session tests.
+- The bindings pin passed against two copies of *default.khc* that CSP wrote on two closes, with the same 71 bindings and different bytes; the hash pin had rejected the second.
+- Dry run with every CSP closed: the settings snapshot copied 2,510 files (103 MB) and recorded 31,679 in about 16 seconds; an immediate comparison found zero differences.
+- Live acceptance (*tests/acceptance_hidden.py*), CSP EX 1.11.10 on a private desktop, run through the controller with preflight, capture, and tokens. Nothing appeared on the visible desktop. The passing run took 76 seconds: snapshot and launch 22 seconds; *Ctrl+N*; the *New* dialog confirmed with a posted *Enter* (its capture showed the dialog over CSP); *Ctrl+A* then *Ctrl+Z* as one command sequence, after which the capture matched the one before (0.06% of pixels changed); *Save As* to a *.clip* (226,310 bytes) and, with the type list switched to PNG, to a PNG (10,219 bytes) in *Exports*, no follow-up prompt; *WM_CLOSE*, exit code 0. The restore put back 64 files and 11 *ComDlg32* values, all of them naming the session's files or CSP, with no conflict and zero residual difference, and deleted the snapshot. The two saved files were deleted afterward.
+- Two earlier attempts failed and were fixed before that run. The first timed out at startup: on the hidden desktop the text-input framework creates *UAC Input Indicator* windows inside CSP's process, which counted as extra main windows; only CSP's GUID-named classes count now. Its restore put back CSP's 44 changed files, and also 7 *ComDlg32* values: no file dialog was used in that session, so another program had probably written them in those 100 seconds, and the restore of that commit reverted every *ComDlg32* change. That led to the scoped, three-way restore. The second stopped at the step after *Ctrl+A*: a visible selection animates, so no capture taken while it shows can match the next one exactly, as the capture-bound input requires; it also showed that a key-up posted to a dialog the key-down had closed must follow the focus. Its forced close restored the settings with zero residual. CSP ran about 5 minutes in all.
+- An independent review of the first commit led to the three-way restore, the scoped *ComDlg32* restore, the root checks, the *New*-dialog-only rule for CSP's own dialogs, and the session tool running off the worker thread.
+
+## 2026-10-25: first full install on the machine it was built on
 
 - PR #2 merged: the PowerShell audit accepts the CST path roots, the root policy is single-sourced from `csp_mcp/config.py` with a drift test, and a PowerShell policy test runs in CI under 5.1 and 7.
-- Machine ACL remediation (owner-run): orphaned foreign-SID grants and `Authenticated Users` Modify removed from the project folder, the `cst_copy` root, and the `cst_ascii_copy` root; explicit owner `FullControl` in place; inheritance isolated per folder.
+- Machine ACL remediation, run by hand: orphaned foreign-SID grants and `Authenticated Users` Modify removed from the project folder, the `cst_copy` root, and the `cst_ascii_copy` root; explicit owner `FullControl` in place; inheritance isolated per folder.
 - *install.ps1* completed end to end for the first time: ACL asserts passed on all audited targets, Python 3.14 venv accepted, hash-verified lockfile, `pip check` clean, production profile passed runtime validation. Unit suite from the installed venv: 92 tests, all pass.
 - Fixed during this pass: a second PowerShell 5.1 embedded-quote `-c` argument (the venv version check f-string), and pip logging crashes on the ANSI codepage (`PYTHONIOENCODING=utf-8` for child Python calls).
 
@@ -13,7 +22,7 @@ Evidence for the `csp-1.11.10-dpi96-v1` profile: CLIP STUDIO PAINT 1.11.10.0 at 
 
 - The installer accepts CPython 3.13 and 3.14, and CI runs the unit suite on both. The dependency lockfile resolves identically for both minors.
 - Fixed the interpreter probe for PowerShell 5.1: the probe embedded double quotes, which PS 5.1 strips when passing `-c` arguments to native executables, so the probe failed on every interpreter and *install.ps1* always reported that Python was not found. The probe is now quote-free; a missing rename of a helper call site was caught and fixed by a unit harness around the resolver.
-- On the owner machine (no *py* launcher; Python install-manager layout under *AppData\Local\Python*), the resolver found `pythoncore-3.14-64` through PATH, created *.venv* on Python 3.14, installed the hash-verified lockfile, and passed `pip check`; the unit suite passed there: 90 tests.
+- On the machine it was built on (no *py* launcher; Python install-manager layout under *AppData\Local\Python*), the resolver found `pythoncore-3.14-64` through PATH, created *.venv* on Python 3.14, installed the hash-verified lockfile, and passed `pip check`; the unit suite passed there: 90 tests.
 - The ACL asserts were not exercised end to end on this machine: the project directory grants Modify to a non-owner SID, so *install.ps1* fail-closed as designed. Pre-existing and unrelated to Python support.
 
 ## 2026-09-23: public fork
@@ -38,6 +47,7 @@ Evidence for the `csp-1.11.10-dpi96-v1` profile: CLIP STUDIO PAINT 1.11.10.0 at 
 ## Not yet covered
 
 - The locked Python 3.13 deployment has been tested only in CI, not against a running CSP.
-- `csp_open_document` (opening a file through CSP's command line) and a submitted save through the native *Save As* dialog have not been exercised on 1.11.10.
+- `csp_open_document` has not been exercised on 1.11.10 with either backend. A submitted save through the native *Save As* dialog has been exercised only with the hidden backend.
+- Hidden backend: the mouse wheel, typed text and IME, tools that read the physical key state, posted clicks and drags through the MCP tools (the feasibility run posted them directly), and Auto Actions.
 - No Auto Action is registered, so `csp_run_auto_action` has only unit coverage.
 - Window DPIs other than 96, and dialog languages other than French.
