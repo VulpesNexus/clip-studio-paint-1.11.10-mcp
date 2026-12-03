@@ -20,33 +20,34 @@ Optional settings, in a `hidden_desktop` object of the local configuration:
 | `close_timeout_seconds` | 60 | How long a close waits after *WM_CLOSE* |
 | `guard_poll_ms` | 1000 | How often the guard looks for a CSP you started |
 
-A settings root must be a *CELSYS*, *CELSYS_EN*, or *CELSYSUserData* folder; the snapshot folder must not overlap a settings root or a path root. Folders under `reference_only` (by default *CLIPStudioCommon/Material* and *CLIPStudioPaintData* in the documents folder, about 1.2 GB on the machine it was built on, and all of *ProgramData*) are checked by size and time stamp instead of being copied.
+A settings root must be a *CELSYS*, *CELSYS_EN*, or *CELSYSUserData* folder; settings roots must not contain one another, and neither a path root nor the snapshot folder may overlap one. These settings are read only when the backend is `hidden`. Folders under `reference_only` (by default *CLIPStudioCommon/Material* and *CLIPStudioPaintData* in the documents folder, about 1.2 GB on the machine it was built on, and all of *ProgramData*) are checked by size and time stamp instead of being copied.
 
 ## A session
 
 - `csp_launch` refuses while any CLIP STUDIO process is running, or while an earlier session left a snapshot that was never restored. Otherwise it snapshots the settings (about 15 seconds for 100 MB copied and 30,000 files recorded), starts CSP on the private desktop inside a job that ends it if the server dies, and waits until the main window is ready.
 - Capture, registered commands, Auto Actions, clicks, drags, pointer moves, navigation keys, `csp_cancel`, the native file dialog, and `csp_open_document` work through the same preflight, capture, and token flow as before.
 - `csp_hidden_session` with `action: "close"` sends *WM_CLOSE*. If CSP does not exit in time, a prompt is probably open: the call says so and lists CSP's visible windows; capture and answer it, or repeat with `force: true` to end CSP and its child processes. After CSP exits, the settings are restored and compared again; the result lists what was restored and must report zero residual differences.
-- When the server exits, it closes its CSP (forcing it after the timeout) and restores the settings.
-- While a session runs, the guard checks every second for a CLIP STUDIO process it did not start. If one appears, it closes its own CSP (*WM_CLOSE*, then ending its own process tree after 30 seconds) and does not restore the settings while that CSP runs, since writing over files another CSP has open could damage them. The snapshot stays pending; once every CSP is closed, `csp_hidden_session` with `action: "restore_pending"` puts the settings back, and `"discard_pending"` deletes the snapshot after a review.
+- When the server exits, it closes its CSP (forcing it after the timeout) and restores the settings, unless a restore is already deferred (below).
+- While a session runs, the guard checks every second for a CLIP STUDIO process it did not start. If one appears, it closes its own CSP (*WM_CLOSE*, then ending its own process tree after 30 seconds) and does not restore the settings while that CSP runs, since writing over files another CSP has open could damage them. The snapshot stays pending, also across a server restart; once every CSP is closed, `csp_hidden_session` with `action: "restore_pending"` puts the session's changes back, and `"discard_pending"` deletes the snapshot after a review.
+- `csp_hidden_session` with `status` and with `close` and `force: true` run outside the worker thread, so they still answer when a call is stuck behind a hung CSP.
 
 ## What the settings guard covers
 
-CSP writes dozens of files while it runs and when it closes: preferences, palette and workspace state, the shortcut database, brush and color state, a document-catalog entry for each new document, and boot counters. Windows also records every path typed into a file dialog in *HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\ComDlg32*. Before CSP starts, the guard copies the settings files and records the values under that key and under *HKCU\Software\CELSYS*. After CSP exits, it puts back every changed or removed file and value, moves the files CSP added into the snapshot's quarantine, deletes added registry keys, and compares again. A clean restore deletes the snapshot, which holds a copy of CSP's sign-in database. A changed file under a reference-only folder cannot be put back; it is reported as unrestorable and the snapshot is kept.
+CSP writes dozens of files while it runs and when it closes: preferences, palette and workspace state, the shortcut database, brush and color state, a document-catalog entry for each new document, and boot counters. Windows also records every path typed into a file dialog in *HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\ComDlg32*. Before CSP starts, the guard copies the settings files and records the values under that key and under *HKCU\Software\CELSYS*. When CSP exits, it records what every changed entry looks like at that moment. The restore then works three ways: it reverts an entry only while it still looks as the session left it, so anything changed afterward (by a CSP you started, or another program) is reported as a conflict and left alone. Changed and removed files are copied back, files CSP added are moved into the snapshot's quarantine, and the result is compared again. A clean restore deletes the snapshot, which holds a copy of CSP's sign-in database. A changed file under a reference-only folder cannot be put back; it is reported as unrestorable and the snapshot is kept.
 
-Known limits: the registry restore also reverts a file dialog you used in another program during the session, since the *ComDlg32* values are shared. The documents you save into the path roots are, of course, kept.
+*ComDlg32* is shared by every program, so there the guard reverts a list only when every entry added or changed in it names a file the session saved or opened, or CSP's executable; a list another program also wrote to during the session is left as it is and reported, entry names only. A dialog list whose only change is a new order (CSP saving over a file already in the list) is left reordered. The documents you save into the path roots are, of course, kept.
 
 ## What differs from the foreground backend
 
 | Area | Hidden backend |
 |---|---|
 | Launch | CSP is started by the server only, with no document argument: CSP's command-line handoff looks for a running instance on the caller's desktop and would start a second, visible one |
-| Capture | *PrintWindow* of each visible CSP window, composed in z-order and cropped to the main window: CSP's own dialogs appear in the capture; no other program's windows can |
+| Capture | *PrintWindow* of each visible CSP window, composed in z-order and cropped to the main window: CSP's own dialogs appear in the capture; no other program's windows can. Windows count as CSP's by their GUID-named classes (and *#32770*): on the hidden desktop the text-input framework also creates *UAC Input Indicator* windows inside CSP's process |
 | Keys | Posted *WM_KEYDOWN*/*WM_KEYUP* (*WM_SYSKEY\** with Alt), with the modifiers set in the key state CSP's thread shares with the server's worker thread while the keys are read |
 | Mouse | Posted left-button messages in the client coordinates of the CSP window under the point; no cursor movement |
 | Focus | Never changed; "foreground" means CSP's own active window |
 | User activity | Not checked: physical input cannot reach the private desktop |
-| CSP's own dialogs | The New dialog and CSP's other self-drawn dialogs take generic capture-bound input; a standard *#32770* dialog still needs `csp_native_file_dialog` or `csp_cancel` |
+| CSP's own dialogs | The *New* dialog takes generic capture-bound input, since the capture shows it; CSP's other dialogs (warnings, save prompts) take only `csp_cancel`, and a standard *#32770* dialog still needs `csp_native_file_dialog` or `csp_cancel` |
 | Save As | `csp_native_file_dialog` also selects the file type that matches the extension (*CLIP STUDIO FORMAT*, *PNG*, *JPEG*, *BMP*, *TIFF*, *Targa*, *Photoshop Document*, *Photoshop Big Document*, in the English interface); the dialog fails closed when the list is not recognized |
 | `csp_open_document` | Sends the registered *Ctrl+O* and fills CSP's *Open* dialog |
 
@@ -59,7 +60,9 @@ These were not verified on the hidden desktop and return `E_CAPABILITY_UNAVAILAB
 - `csp_window_action`;
 - the profiled New-dialog, page-copy-warning, and CST-conversion tools: generic input covers CSP's own dialogs here.
 
-Still unverified even where enabled: tools that read the physical key state (*Space*-drag panning, a modifier held during a drag), and pen pressure, which mouse messages cannot carry.
+While a selection is visible, its marching ants animate, so no capture matches the next one pixel for pixel and capture-bound input is refused; run the steps that follow a selection in one `csp_run_command_sequence`, as the acceptance test does with *Ctrl+A* and *Ctrl+Z*, or deselect first.
+
+Still unverified even where enabled: tools that read the physical key state (*Space*-drag panning, a modifier held during a drag), and pen pressure, which mouse messages cannot carry. CSP features that hand off to another program through the shell (help links, the *CLIP STUDIO* launcher) could open a window on your desktop if that program is already running there; no registered command does this, but a generic click could.
 
 ## How it works
 

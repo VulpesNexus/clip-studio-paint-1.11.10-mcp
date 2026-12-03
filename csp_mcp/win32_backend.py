@@ -488,7 +488,7 @@ def enum_csp_windows(expected_executable: Path, *, include_dialogs: bool = False
             return True
         if os.path.normcase(os.path.abspath(record.executable)) != expected:
             return True
-        if hidden_pid is not None and record.pid != hidden_pid:
+        if hidden_pid is not None and (record.pid != hidden_pid or not _HIDDEN.is_csp_window(hwnd)):
             return True
         if not record.visible and not record.minimized:
             return True

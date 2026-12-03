@@ -22,6 +22,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import time
@@ -32,13 +33,18 @@ from typing import Any, Iterable, Protocol
 
 
 MANIFEST_NAME = "manifest.json"
+END_STATE_NAME = "end-state.json"
+MARKERS_NAME = "markers.json"
 PENDING_MARKER = "PENDING"
+_SNAPSHOT_NAME = re.compile(r"\d{8}-\d{6}-[0-9a-f]{8}")
+# Names that tie an entry of a shared key to the session in any case.
+SESSION_MARKERS = ("CLIPStudioPaint.exe",)
 # HKCU keys whose values a hidden session restores.  Fixed in code: the
 # configuration cannot widen what the guard writes to the registry.
-GUARDED_REGISTRY_KEYS = (
-    r"Software\Microsoft\Windows\CurrentVersion\Explorer\ComDlg32",
-    r"Software\CELSYS",
-)
+COMDLG32_KEY = r"Software\Microsoft\Windows\CurrentVersion\Explorer\ComDlg32"
+GUARDED_REGISTRY_KEYS = (COMDLG32_KEY, r"Software\CELSYS")
+# Keys every program writes to: only entries that mention the session are reverted.
+SHARED_REGISTRY_KEYS = frozenset({COMDLG32_KEY})
 
 
 @dataclass(frozen=True)
@@ -64,6 +70,8 @@ class RegistryStore(Protocol):
     def delete_value(self, key: str, name: str) -> None: ...
 
     def delete_key(self, key: str) -> None: ...
+
+    def create_key(self, key: str) -> None: ...
 
 
 class WindowsRegistry:
@@ -118,6 +126,9 @@ class WindowsRegistry:
     def delete_value(self, key: str, name: str) -> None:
         with self._winreg.OpenKey(self._winreg.HKEY_CURRENT_USER, key, 0, self._winreg.KEY_SET_VALUE) as handle:
             self._winreg.DeleteValue(handle, name)
+
+    def create_key(self, key: str) -> None:
+        self._winreg.CloseKey(self._winreg.CreateKeyEx(self._winreg.HKEY_CURRENT_USER, key, 0, self._winreg.KEY_READ))
 
     def delete_key(self, key: str) -> None:
         winreg = self._winreg
@@ -195,6 +206,14 @@ def _scan(root: Path) -> tuple[dict[str, dict[str, int]], set[str]]:
 
 
 class SettingsGuard:
+    """Snapshot, then a three-way restore: snapshot, session end, and now.
+
+    When the hidden CSP exits, :meth:`record_end_state` notes what every differing
+    entry looked like at that moment.  The restore reverts an entry only while it
+    is still in that state; anything changed since (by a CSP the user started, or
+    another program) is reported as a conflict and left alone.
+    """
+
     def __init__(
         self,
         roots: Iterable[GuardRoot],
@@ -216,10 +235,14 @@ class SettingsGuard:
     def pending_snapshots(self) -> list[Path]:
         if not self.snapshot_parent.is_dir():
             return []
-        return sorted(item for item in self.snapshot_parent.iterdir() if (item / PENDING_MARKER).is_file())
+        return sorted(
+            item for item in self.snapshot_parent.iterdir()
+            if item.is_dir() and _SNAPSHOT_NAME.fullmatch(item.name)
+            and (item / PENDING_MARKER).is_file() and (item / MANIFEST_NAME).is_file()
+        )
 
     def adopt(self, snapshot_dir: Path) -> None:
-        if not (snapshot_dir / PENDING_MARKER).is_file() or snapshot_dir.parent != self.snapshot_parent:
+        if snapshot_dir not in self.pending_snapshots():
             raise ValueError("Not a pending snapshot of this guard")
         self.snapshot_dir = snapshot_dir
 
@@ -231,8 +254,20 @@ class SettingsGuard:
         self.snapshot_parent.mkdir(parents=True, exist_ok=True)
         target = self.snapshot_parent / (time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:8])
         target.mkdir()
-        (target / PENDING_MARKER).write_text("snapshot in progress\n", encoding="utf-8")
-        manifest: dict[str, Any] = {"version": 1, "roots": {}, "registry": {}}
+        try:
+            summary = self._write_snapshot(target)
+        except BaseException:
+            # CSP has not started yet, so nothing needs restoring: drop the partial copy.
+            shutil.rmtree(target, onerror=_force_remove)
+            raise
+        # The marker is written last: a folder without it is never taken for a snapshot.
+        (target / PENDING_MARKER).write_text("restore pending\n", encoding="utf-8")
+        self.snapshot_dir = target
+        summary["seconds"] = round(time.monotonic() - started, 2)
+        return summary
+
+    def _write_snapshot(self, target: Path) -> dict[str, Any]:
+        manifest: dict[str, Any] = {"version": 2, "roots": {}, "registry": {}}
         copied_bytes = 0
         copied_files = 0
         for root in self.roots:
@@ -264,21 +299,39 @@ class SettingsGuard:
             for key in self.registry_keys:
                 manifest["registry"][key] = self.registry.read_tree(key)
         (target / MANIFEST_NAME).write_text(json.dumps(manifest, indent=1), encoding="utf-8")
-        (target / PENDING_MARKER).write_text("restore pending\n", encoding="utf-8")
-        self.snapshot_dir = target
         return {
             "snapshotId": target.name,
             "copiedFiles": copied_files,
             "copiedBytes": copied_bytes,
             "recordedFiles": sum(len(item["files"]) for item in manifest["roots"].values()),
             "registryKeys": len(manifest["registry"]),
-            "seconds": round(time.monotonic() - started, 2),
         }
 
     def _manifest(self) -> dict[str, Any]:
         if self.snapshot_dir is None:
             raise RuntimeError("No snapshot was taken")
-        return json.loads((self.snapshot_dir / MANIFEST_NAME).read_text(encoding="utf-8"))
+        manifest = json.loads((self.snapshot_dir / MANIFEST_NAME).read_text(encoding="utf-8"))
+        # A restore against different folders would treat every file there as added.
+        configured = {root.label: os.path.normcase(os.path.abspath(str(root.path))) for root in self.roots}
+        recorded = {label: os.path.normcase(os.path.abspath(entry["source"])) for label, entry in manifest["roots"].items()}
+        if configured != recorded or set(manifest["registry"]) != set(self.registry_keys):
+            raise RuntimeError("The settings roots changed since this snapshot was taken; restore it by hand")
+        return manifest
+
+    # ----- session markers (names that tie shared registry entries to the session) -----
+    def add_markers(self, names: Iterable[str]) -> None:
+        if self.snapshot_dir is None:
+            return
+        path = self.snapshot_dir / MARKERS_NAME
+        current = set(json.loads(path.read_text(encoding="utf-8"))) if path.is_file() else set()
+        current.update(name for name in names if name)
+        path.write_text(json.dumps(sorted(current)), encoding="utf-8")
+
+    def markers(self) -> list[str]:
+        if self.snapshot_dir is None:
+            return []
+        path = self.snapshot_dir / MARKERS_NAME
+        return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else []
 
     # ----- compare -----
     def compare(self) -> dict[str, Any]:
@@ -305,14 +358,12 @@ class SettingsGuard:
                             changed.append(relative)
                 elif (new["size"], new["mtime"]) != (old["size"], old["mtime"]):
                     changed.append(relative)
-            added_folders = sorted(set(folders) - set(entry["folders"]))
-            removed_folders = sorted(set(entry["folders"]) - set(folders))
             result["files"][root.label] = {
                 "added": added,
                 "removed": removed,
                 "changed": changed,
-                "addedFolders": added_folders,
-                "removedFolders": removed_folders,
+                "addedFolders": sorted(set(folders) - set(entry["folders"])),
+                "removedFolders": sorted(set(entry["folders"]) - set(folders)),
             }
         if self.registry is not None:
             for key in self.registry_keys:
@@ -328,65 +379,138 @@ class SettingsGuard:
             count += sum(len(item[key]) for key in item)
         return count
 
+    # ----- end state -----
+    def _fingerprint(self, root: GuardRoot, relative: str) -> Any:
+        path = root.path / relative
+        try:
+            info = path.lstat()
+        except OSError:
+            return None
+        if not stat.S_ISREG(info.st_mode):
+            return ["other"]
+        if root.is_reference(relative):
+            return ["stat", int(info.st_size), int(info.st_mtime_ns)]
+        try:
+            return ["sha256", _sha256(path)]
+        except OSError:
+            return ["unreadable"]
+
+    def _registry_now(self) -> dict[str, dict[str, dict[str, tuple[int, str]]]]:
+        if self.registry is None:
+            return {}
+        return {key: self.registry.read_tree(key) or {} for key in self.registry_keys}
+
+    def record_end_state(self) -> None:
+        """Note what every differing entry looks like now, at the end of the session."""
+        if self.snapshot_dir is None or (self.snapshot_dir / END_STATE_NAME).is_file():
+            return
+        difference = self.compare()
+        files: dict[str, dict[str, Any]] = {}
+        for root in self.roots:
+            item = difference["files"][root.label]
+            files[root.label] = {
+                relative: self._fingerprint(root, relative)
+                for relative in item["added"] + item["changed"] + item["removed"]
+            }
+        registry: dict[str, Any] = {}
+        now = self._registry_now()
+        for key, item in difference["registry"].items():
+            live = now.get(key, {})
+            values = {}
+            for subkey, name in item["addedValues"] + item["changedValues"] + item["removedValues"]:
+                value = live.get(subkey, {}).get(name)
+                values[f"{subkey}\n{name}"] = list(value) if value is not None else None
+            registry[key] = {"values": values, "addedKeys": item["addedKeys"], "removedKeys": item["removedKeys"]}
+        (self.snapshot_dir / END_STATE_NAME).write_text(
+            json.dumps({"files": files, "registry": registry}, indent=1), encoding="utf-8"
+        )
+
+    def _end_state(self) -> dict[str, Any]:
+        self.record_end_state()
+        return json.loads((self.snapshot_dir / END_STATE_NAME).read_text(encoding="utf-8"))
+
     # ----- restore -----
     def restore(self) -> dict[str, Any]:
         if self.snapshot_dir is None:
             raise RuntimeError("No snapshot was taken")
         manifest = self._manifest()
-        before = self.compare()
+        end = self._end_state()
+        markers = [marker.casefold() for marker in self.markers() + list(SESSION_MARKERS) if marker]
+        conflicts: list[str] = []
         unrestorable: list[str] = []
+        reverted_files: dict[str, list[str]] = {}
         quarantine = self.snapshot_dir / "added"
         for root in self.roots:
-            difference = before["files"][root.label]
             entry = manifest["roots"][root.label]
-            for relative in difference["added"]:
+            ours = end["files"].get(root.label, {})
+            done: list[str] = []
+            for relative, end_print in sorted(ours.items()):
+                name = f"{root.label}/{relative}"
+                if self._fingerprint(root, relative) != end_print:
+                    conflicts.append(name)
+                    continue
+                record = entry["files"].get(relative)
                 live = root.path / relative
-                if _is_reparse(live) or live.is_dir():
-                    unrestorable.append(f"{root.label}/{relative}")
+                if record is None:
+                    # Added during the session: keep it in the quarantine, then remove it.
+                    if _is_reparse(live) or live.is_dir():
+                        unrestorable.append(name)
+                        continue
+                    kept = quarantine / root.label / relative
+                    kept.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(live), str(kept))
+                elif "sha256" not in record:
+                    unrestorable.append(name)
                     continue
-                kept = quarantine / root.label / relative
-                kept.parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(live), str(kept))
-            for relative in difference["changed"] + difference["removed"]:
-                record = entry["files"][relative]
-                if "sha256" not in record:
-                    unrestorable.append(f"{root.label}/{relative}")
-                    continue
-                live = root.path / relative
-                if live.is_symlink() or (live.exists() and not live.is_file()):
-                    unrestorable.append(f"{root.label}/{relative}")
-                    continue
-                live.parent.mkdir(parents=True, exist_ok=True)
-                if live.exists():
-                    os.chmod(live, stat.S_IWRITE | stat.S_IREAD)
-                shutil.copy2(self.snapshot_dir / "files" / root.label / relative, live)
-            for relative in sorted(difference["addedFolders"], key=lambda value: value.count("/"), reverse=True):
+                else:
+                    if _is_reparse(live) or (live.exists() and not live.is_file()):
+                        unrestorable.append(name)
+                        continue
+                    live.parent.mkdir(parents=True, exist_ok=True)
+                    if live.exists():
+                        os.chmod(live, stat.S_IWRITE | stat.S_IREAD)
+                    shutil.copy2(self.snapshot_dir / "files" / root.label / relative, live)
+                done.append(relative)
+            reverted_files[root.label] = done
+            now_folders = _scan(root.path)[1]
+            for relative in sorted(set(now_folders) - set(entry["folders"]), key=lambda value: value.count("/"), reverse=True):
                 folder = root.path / relative
-                try:
+                if folder.is_dir() and not any(folder.iterdir()):
                     folder.rmdir()
-                except OSError:
-                    unrestorable.append(f"{root.label}/{relative}/")
-            for relative in sorted(difference["removedFolders"], key=lambda value: value.count("/")):
+            for relative in sorted(set(entry["folders"]) - set(now_folders), key=lambda value: value.count("/")):
                 (root.path / relative).mkdir(parents=True, exist_ok=True)
             if not entry["existed"] and root.path.is_dir() and not any(root.path.iterdir()):
                 root.path.rmdir()
-        registry_restored = 0
+        registry_report: dict[str, Any] = {}
         if self.registry is not None:
             for key in self.registry_keys:
-                registry_restored += _restore_registry(self.registry, key, manifest["registry"].get(key))
+                registry_report[key] = _restore_registry(
+                    self.registry, key, manifest["registry"].get(key), end["registry"].get(key, {}),
+                    markers if key in SHARED_REGISTRY_KEYS else None,
+                )
+                conflicts.extend(f"HKCU\\{item}" for item in registry_report[key]["conflicts"])
+        # Residual: what the session changed and the restore was meant to put back.
         after = self.compare()
-        residual = self.difference_count(after)
+        residual: list[str] = []
+        for root in self.roots:
+            item = after["files"][root.label]
+            differing = set(item["added"] + item["changed"] + item["removed"])
+            residual.extend(f"{root.label}/{relative}" for relative in reverted_files[root.label] if relative in differing)
+        for key, report in registry_report.items():
+            residual.extend(f"HKCU\\{item}" for item in report["residual"])
         result = {
             "snapshotId": self.snapshot_dir.name,
-            "differencesBefore": _summary(before),
-            "differenceCountBefore": self.difference_count(before),
-            "registryValuesRestored": registry_restored,
+            "revertedFiles": {label: len(items) for label, items in reverted_files.items()},
+            "revertedFileNames": reverted_files,
+            "registry": {key: {name: value for name, value in report.items() if name != "residual"}
+                         for key, report in registry_report.items()},
+            "conflicts": sorted(set(conflicts)),
             "unrestorable": sorted(set(unrestorable)),
-            "residualDifferences": after if residual else None,
-            "residualDifferenceCount": residual,
-            "restored": residual == 0,
+            "residual": sorted(set(residual)),
+            "residualDifferenceCount": len(set(residual)),
+            "restored": not residual and not conflicts and not unrestorable,
         }
-        if residual == 0:
+        if result["restored"]:
             self.discard()
         return result
 
@@ -399,20 +523,6 @@ class SettingsGuard:
 def _force_remove(function: Any, path: str, _info: Any) -> None:
     os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
     function(path)
-
-
-def _summary(difference: dict[str, Any]) -> dict[str, Any]:
-    files = {
-        label: {key: len(value) for key, value in item.items()}
-        for label, item in difference["files"].items()
-    }
-    registry = {
-        key: {name: len(value) for name, value in item.items()}
-        for key, item in difference["registry"].items()
-    }
-    return {"files": files, "registry": registry, "changedFiles": {
-        label: item["changed"] + item["removed"] for label, item in difference["files"].items()
-    }}
 
 
 def _registry_difference(
@@ -435,22 +545,85 @@ def _registry_difference(
     }
 
 
-def _restore_registry(registry: RegistryStore, root_key: str, before: dict[str, dict[str, list[Any]]] | None) -> int:
-    now = registry.read_tree(root_key) or {}
+def _mentions(data_hex: str, markers: list[str]) -> bool:
+    data = bytes.fromhex(data_hex)
+    texts = [data.decode("utf-16-le", "ignore"), data[1:].decode("utf-16-le", "ignore"), data.decode("latin-1")]
+    return any(marker in text.casefold() for text in texts for marker in markers)
+
+
+def _restore_registry(
+    registry: RegistryStore,
+    root_key: str,
+    before: dict[str, dict[str, list[Any]]] | None,
+    end: dict[str, Any],
+    markers: list[str] | None,
+) -> dict[str, Any]:
+    """Revert the session's registry changes under one guarded key.
+
+    ``markers`` is given for keys shared with every program (ComDlg32): a subkey
+    is reverted only when every value added or changed in it mentions the session
+    (a file it saved or opened, or CSP's executable); a subkey another program also
+    wrote to is left alone and reported.
+    """
     before = before or {}
-    restored = 0
-    # Keys the session added, deepest first, so each one is empty when deleted.
-    for key in sorted(set(now) - set(before), key=lambda value: value.count("\\"), reverse=True):
-        registry.delete_key(key)
-        restored += 1
-    for key, values in before.items():
-        live = now.get(key, {})
-        for name in set(live) - set(values):
-            registry.delete_value(key, name)
-            restored += 1
-        for name, value in values.items():
-            kind, data_hex = value
-            if tuple(live.get(name, ())) != (kind, data_hex):
-                registry.set_value(key, name, int(kind), str(data_hex))
-                restored += 1
-    return restored
+    now = registry.read_tree(root_key) or {}
+    end_values: dict[str, Any] = end.get("values", {})
+    report: dict[str, Any] = {"reverted": [], "leftForOtherPrograms": [], "conflicts": [], "residual": []}
+
+    by_subkey: dict[str, list[tuple[str, Any]]] = {}
+    for joined, end_value in end_values.items():
+        subkey, _, name = joined.partition("\n")
+        by_subkey.setdefault(subkey, []).append((name, end_value))
+    for key in end.get("addedKeys", []):
+        by_subkey.setdefault(key, [])
+
+    def current(subkey: str, name: str) -> Any:
+        value = now.get(subkey, {}).get(name)
+        return list(value) if value is not None else None
+
+    revert_subkeys: list[str] = []
+    for subkey, items in sorted(by_subkey.items()):
+        if markers is not None:
+            new_values = [value for name, value in items if value is not None and name != "MRUListEx"]
+            ours = bool(new_values) and all(_mentions(value[1], markers) for value in new_values)
+            if not ours:
+                report["leftForOtherPrograms"].extend(f"{subkey}\\{name or '(default)'}" for name, _ in items)
+                continue
+        if any(current(subkey, name) != value for name, value in items):
+            report["conflicts"].extend(f"{subkey}\\{name or '(default)'}" for name, value in items
+                                       if current(subkey, name) != value)
+            continue
+        revert_subkeys.append(subkey)
+
+    added_keys = set(end.get("addedKeys", []))
+    for subkey in sorted(revert_subkeys, key=lambda value: value.count("\\"), reverse=True):
+        if subkey in added_keys:
+            if subkey in now:
+                registry.delete_key(subkey)
+            report["reverted"].append(subkey + "\\*")
+            continue
+        for name, _end_value in by_subkey[subkey]:
+            original = before.get(subkey, {}).get(name)
+            if original is None:
+                registry.delete_value(subkey, name)
+            else:
+                registry.set_value(subkey, name, int(original[0]), str(original[1]))
+            report["reverted"].append(f"{subkey}\\{name or '(default)'}")
+    # Keys removed during the session come back even when they held no values.
+    for subkey in end.get("removedKeys", []):
+        if subkey not in now and subkey in before and not before[subkey]:
+            registry.create_key(subkey)
+            report["reverted"].append(subkey + "\\")
+
+    after = registry.read_tree(root_key) or {}
+    for subkey in revert_subkeys:
+        if subkey in added_keys:
+            if subkey in after:
+                report["residual"].append(subkey + "\\*")
+            continue
+        for name, _ in by_subkey[subkey]:
+            original = before.get(subkey, {}).get(name)
+            live = after.get(subkey, {}).get(name)
+            if (list(live) if live is not None else None) != (list(original) if original is not None else None):
+                report["residual"].append(f"{subkey}\\{name or '(default)'}")
+    return report

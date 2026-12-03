@@ -19,6 +19,7 @@ import ctypes
 import ctypes.wintypes as wt
 import os
 import queue
+import re
 import subprocess
 import threading
 import time
@@ -53,6 +54,8 @@ user32.GetWindowRect.argtypes = [HWND, ctypes.POINTER(wt.RECT)]
 user32.IsWindowVisible.argtypes = [HWND]
 user32.IsIconic.argtypes = [HWND]
 user32.IsWindow.argtypes = [HWND]
+user32.GetAncestor.argtypes = [HWND, wt.UINT]
+user32.GetAncestor.restype = HWND
 user32.GetWindow.argtypes = [HWND, wt.UINT]
 user32.GetWindow.restype = HWND
 user32.GetWindowLongW.argtypes = [HWND, ctypes.c_int]
@@ -414,13 +417,14 @@ class HiddenDesktop:
     def call(self, function: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         if self.on_worker():
             return function(*args, **kwargs)
-        if self._thread is None or not self._thread.is_alive():
+        thread = self._thread
+        if thread is None or not thread.is_alive():
             raise BridgeError("E_CAPABILITY_UNAVAILABLE", "The hidden-desktop worker is not running")
         done = threading.Event()
         box: list[tuple[bool, Any]] = []
         self._calls.put((function, args, kwargs, done, box))
         while not done.wait(0.5):
-            if not self._thread.is_alive():
+            if not thread.is_alive():
                 raise BridgeError("E_CAPABILITY_UNAVAILABLE", "The hidden-desktop worker stopped")
         ok, value = box[0]
         if not ok:
@@ -476,6 +480,22 @@ def _rect(hwnd: int) -> tuple[int, int, int, int]:
     rect = wt.RECT()
     user32.GetWindowRect(hwnd, ctypes.byref(rect))
     return int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)
+
+
+# CSP 1.11.10 names its window classes after GUIDs.  On the hidden desktop the
+# text-input framework also creates windows inside CSP's process ("UAC Input
+# Indicator" and its overlay), so the process id alone does not make a window CSP's.
+_CSP_CLASS = re.compile(r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}")
+
+
+def is_csp_class(name: str) -> bool:
+    return name == "#32770" or bool(_CSP_CLASS.match(name))
+
+
+def is_csp_window(hwnd: int) -> bool:
+    """A CSP window, or a child of one: judged by the class of its root window."""
+    root = int(user32.GetAncestor(hwnd, 2) or 0) or hwnd  # GA_ROOT
+    return is_csp_class(_class(root))
 
 
 def _paintable(hwnd: int) -> bool:
@@ -543,6 +563,7 @@ class HiddenSession:
         self.events: list[dict[str, Any]] = []
         self.last_restore: dict[str, Any] | None = None
         self._closing = False
+        self._close_posted_at = 0.0
         self._monitor: threading.Thread | None = None
         self._monitor_stop = threading.Event()
 
@@ -628,7 +649,7 @@ class HiddenSession:
         for hwnd in self.desktop.windows():
             if _pid_of(hwnd) != pid or user32.GetWindow(hwnd, GW_OWNER) or not user32.IsWindowVisible(hwnd):
                 continue
-            if _class(hwnd) in {"#32770", "SysShadow"}:
+            if _class(hwnd) == "#32770" or not is_csp_class(_class(hwnd)):
                 continue
             left, top, right, bottom = _rect(hwnd)
             area = max(0, right - left) * max(0, bottom - top)
@@ -640,66 +661,117 @@ class HiddenSession:
         pid = self.pid
         result = []
         for hwnd in self.desktop.windows():
-            if pid and _pid_of(hwnd) == pid and _paintable(hwnd):
+            if pid and _pid_of(hwnd) == pid and _paintable(hwnd) and is_csp_class(_class(hwnd)):
                 buffer = ctypes.create_unicode_buffer(256)
                 user32.InternalGetWindowText(hwnd, buffer, 256)
                 result.append({"hwnd": hwnd, "className": _class(hwnd), "title": buffer.value, "rect": list(_rect(hwnd))})
         return result
 
     # ----- close -----
-    def close(self, *, force: bool, timeout_seconds: float | None = None, reason: str = "requested") -> dict[str, Any]:
+    def note_paths(self, paths: list[Path]) -> None:
+        """Remember files the session saved or opened: they tie dialog history to it."""
+        try:
+            self.guard.add_markers([Path(path).name for path in paths])
+        except OSError:
+            pass
+
+    tree_wait_seconds = 10.0
+
+    def _wait_own_tree_gone(self, root_pid: int) -> set[int]:
+        """Wait for CSP's child processes to end; returns the tree that was seen."""
+        deadline = time.monotonic() + self.tree_wait_seconds
+        seen: set[int] = set()
+        while True:
+            entries = self._processes()
+            tree = process_tree(root_pid, entries)
+            alive = {entry.pid for entry in entries if entry.pid in tree}
+            seen |= alive
+            if not alive or time.monotonic() >= deadline:
+                return seen | {root_pid}
+            time.sleep(0.25)
+
+    def close(self, *, force: bool, timeout_seconds: float | None = None, reason: str = "requested",
+              restore: bool = True) -> dict[str, Any]:
         with self._lock:
             process = self.process
             if process is None:
-                return {"closed": True, "wasRunning": False, "restore": self._restore_if_possible()}
+                return {"closed": True, "wasRunning": False,
+                        "restore": self._restore_if_possible() if restore else self.last_restore}
             timeout = self.close_timeout_seconds if timeout_seconds is None else timeout_seconds
             self._closing = True
             self.state = "closing"
             if process.running():
                 main = self.main_window()
-                if main:
-                    user32.PostMessageW(main, WM_CLOSE, 0, 0)
-                if not process.wait(timeout):
+                if force and time.monotonic() - self._close_posted_at < 600:
+                    # An earlier close already waited on a prompt: do not wait again.
+                    timeout = min(timeout, 5)
+                # PostMessage reaches a window on another desktop of the same session.
+                posted = bool(main and user32.PostMessageW(main, WM_CLOSE, 0, 0))
+                if posted:
+                    self._close_posted_at = time.monotonic()
+                if not (posted and process.wait(timeout)):
                     if not force:
                         self.state = "running"
                         self._closing = False
                         return {
                             "closed": False,
-                            "reason": "CSP did not exit after WM_CLOSE; a prompt may be open",
+                            "reason": "CSP did not exit after WM_CLOSE; a prompt may be open"
+                            if posted else "WM_CLOSE could not be posted to CSP's main window",
                             "visibleWindows": self.visible_windows(),
                         }
                     process.terminate_tree()
                     self._event("terminated", processId=process.pid, reason=reason)
             exit_code = process.exit_code()
             self._stop_monitor()
+            own = self._wait_own_tree_gone(int(process.pid))
             process.release()
             self.process = None
             self._event("closed", exitCode=exit_code, reason=reason)
-            return {"closed": True, "wasRunning": True, "exitCode": exit_code, "restore": self._restore_if_possible()}
+            self._record_end_state()
+            report = self._restore_if_possible(exclude=own) if restore else self._defer("not requested")
+            return {"closed": True, "wasRunning": True, "exitCode": exit_code, "restore": report}
 
-    def _restore_if_possible(self) -> dict[str, Any]:
+    def _record_end_state(self) -> None:
+        try:
+            self.guard.record_end_state()
+        except Exception as exc:  # restore can still record it later
+            self._event("endStateError", error=type(exc).__name__)
+
+    def _defer(self, reason: str) -> dict[str, Any]:
+        self.state = "restorePending"
+        report = {"restored": False, "deferred": True, "reason": reason,
+                  "snapshotId": self.guard.snapshot_dir.name if self.guard.snapshot_dir else None}
+        self.last_restore = report
+        self._event("restoreDeferred", reason=reason)
+        return report
+
+    def _restore_if_possible(self, exclude: set[int] = frozenset()) -> dict[str, Any]:
         if self.guard.snapshot_dir is None:
             self.state = "idle"
             return {"restored": True, "snapshot": None}
-        foreign = self.foreign_csp()
+        entries = self._processes()
+        foreign = csp_processes(entries, set(exclude) | self.own_tree(entries))
         if foreign:
             # Writing over settings files that another CSP has open could corrupt them.
-            self.state = "restorePending"
-            report = {
-                "restored": False,
-                "deferred": True,
-                "reason": "A CLIP STUDIO process the hidden session did not start is running",
-                "snapshotId": self.guard.snapshot_dir.name,
-            }
-            self.last_restore = report
-            self._event("restoreDeferred", snapshotId=self.guard.snapshot_dir.name)
-            return report
-        report = self.guard.restore()
+            return self._defer("A CLIP STUDIO process the hidden session did not start is running")
+        try:
+            report = self.guard.restore()
+        except Exception as exc:
+            report = {"restored": False, "error": f"{type(exc).__name__}: {exc}"}
         self.last_restore = report
         self.state = "idle" if report.get("restored") else "restorePending"
         self._event("restored" if report.get("restored") else "restoreIncomplete",
-                    residual=report.get("residualDifferenceCount"))
+                    residual=report.get("residualDifferenceCount"), conflicts=len(report.get("conflicts", [])))
         return report
+
+    def shutdown(self) -> dict[str, Any]:
+        """Server exit: close our CSP; restore only what this process may restore now.
+
+        A restore that was deferred because another CSP ran stays pending for an
+        explicit csp_hidden_session call: it is never run unattended.
+        """
+        deferred = self.state == "restorePending" and self.process is None
+        return self.close(force=True, reason="serverExit", restore=not deferred)
 
     def restore_pending(self, *, discard: bool = False) -> dict[str, Any]:
         with self._lock:
@@ -732,19 +804,19 @@ class HiddenSession:
 
     # ----- monitor -----
     def _start_monitor(self) -> None:
-        self._monitor_stop.clear()
-        self._monitor = threading.Thread(target=self._watch, name="csp-hidden-guard", daemon=True)
+        # A fresh event per guard thread: an old thread that has not exited yet stays stopped.
+        stop = threading.Event()
+        self._monitor_stop = stop
+        self._monitor = threading.Thread(target=self._watch, args=(stop,), name="csp-hidden-guard", daemon=True)
         self._monitor.start()
 
     def _stop_monitor(self) -> None:
+        # Never join here: the caller may hold the lock the guard thread is waiting for.
         self._monitor_stop.set()
-        monitor = self._monitor
-        if monitor is not None and monitor is not threading.current_thread():
-            monitor.join(5)
         self._monitor = None
 
-    def _watch(self) -> None:
-        while not self._monitor_stop.wait(self.guard_poll_seconds):
+    def _watch(self, stop: threading.Event) -> None:
+        while not stop.wait(self.guard_poll_seconds):
             try:
                 self.check_once()
             except Exception as exc:  # the guard must keep running
@@ -759,10 +831,12 @@ class HiddenSession:
             with self._lock:
                 if self.process is process and not self._closing:
                     self._event("exitedUnexpectedly", exitCode=process.exit_code())
+                    self._stop_monitor()
+                    own = self._wait_own_tree_gone(int(process.pid))
                     process.release()
                     self.process = None
-                    self._monitor_stop.set()
-                    self._restore_if_possible()
+                    self._record_end_state()
+                    self._restore_if_possible(exclude=own)
             return
         foreign = self.foreign_csp()
         if foreign:
@@ -785,6 +859,7 @@ class HiddenHooks:
         self._key_released = False
         self._mouse_target = 0
         self._mouse_held = False
+        self._mouse_lparam_last = 0
 
     # ----- guards -----
     def check_thread(self) -> None:
@@ -833,12 +908,16 @@ class HiddenHooks:
         """
         pid = self.pid
         return bool(hwnd and main_hwnd and pid and _pid_of(hwnd) == pid and _pid_of(main_hwnd) == pid
-                    and _class(hwnd) != "SysShadow")
+                    and is_csp_window(hwnd))
+
+    def is_csp_window(self, hwnd: int) -> bool:
+        return is_csp_window(hwnd)
 
     def own_windows(self) -> list[int]:
         self.check_thread()
         pid = self.pid
-        return [hwnd for hwnd in self.desktop.windows() if pid and _pid_of(hwnd) == pid]
+        return [hwnd for hwnd in self.desktop.windows()
+                if pid and _pid_of(hwnd) == pid and is_csp_class(_class(hwnd))]
 
     def window_at_point(self, x: int, y: int) -> int:
         """The deepest CSP window under a point, by z-order on the hidden desktop."""
@@ -941,8 +1020,17 @@ class HiddenHooks:
         return VK_MENU in self._modifiers_down and VK_CONTROL not in self._modifiers_down
 
     def _post(self, hwnd: int, message: int, wparam: int, lparam: int) -> None:
-        if not hwnd or not user32.PostMessageW(hwnd, message, wparam, lparam):
-            raise BridgeError("E_PARTIAL_COMPLETION", "A posted input message was refused", state_change="possible")
+        if hwnd and user32.PostMessageW(hwnd, message, wparam, lparam):
+            return
+        if message in (WM_KEYUP, WM_SYSKEYUP) and not (hwnd and user32.IsWindow(hwnd)):
+            # The key-down closed its window (Enter on a dialog): the key-up goes to
+            # whatever has the focus now, as a physical key-up would.
+            target = self._focus_target()
+            if target and user32.PostMessageW(target, message, wparam, lparam):
+                return
+            return
+        raise BridgeError("E_PARTIAL_COMPLETION", "A posted input message was refused", state_change="possible",
+                          details={"message": message, "windowExists": bool(hwnd and user32.IsWindow(hwnd))})
 
     def _key(self, code: int, up: bool) -> None:
         thread = self.ui_thread()
@@ -1011,7 +1099,10 @@ class HiddenHooks:
         if flags & MOUSEEVENTF_MOVE:
             target = self._captured_or(self._mouse_target) if self._mouse_held else self.window_at_point(x, y)
             if target:
-                self._post(target, WM_MOUSEMOVE, MK_LBUTTON if self._mouse_held else 0, self._mouse_lparam(target, x, y))
+                lparam = self._mouse_lparam(target, x, y)
+                if self._mouse_held:
+                    self._mouse_lparam_last = lparam
+                self._post(target, WM_MOUSEMOVE, MK_LBUTTON if self._mouse_held else 0, lparam)
             time.sleep(0.02)
         if flags & MOUSEEVENTF_LEFTDOWN:
             target = self.window_at_point(x, y)
@@ -1020,7 +1111,8 @@ class HiddenHooks:
             thread = self.ui_thread()
             if thread:
                 self._attach(thread)
-            self._post(target, WM_LBUTTONDOWN, MK_LBUTTON, self._mouse_lparam(target, x, y))
+            self._mouse_lparam_last = self._mouse_lparam(target, x, y)
+            self._post(target, WM_LBUTTONDOWN, MK_LBUTTON, self._mouse_lparam_last)
             self._mouse_target = target
             self._mouse_held = True
             time.sleep(CLICK_PRESS_SECONDS)
@@ -1060,7 +1152,8 @@ class HiddenHooks:
         try:
             if self._mouse_held and self._mouse_target:
                 try:
-                    self._post(self._mouse_target, WM_LBUTTONUP, 0, 0)
+                    # Release at the last posted point, so a broken stroke ends where it stopped.
+                    self._post(self._mouse_target, WM_LBUTTONUP, 0, self._mouse_lparam_last)
                 except BridgeError:
                     pass
             held = self._modifiers_down | self._modifiers_released

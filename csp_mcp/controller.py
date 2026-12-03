@@ -269,7 +269,7 @@ class CspController:
         if session is None:
             return None
         try:
-            return session.close(force=True, reason="serverExit")
+            return session.shutdown()
         finally:
             if self.hidden_desktop is not None and session.process is None:
                 self.hidden_desktop.close()
@@ -298,7 +298,10 @@ class CspController:
             name = getattr(operation, "__name__", "")
             if name in _HIDDEN_DISABLED_OPERATIONS:
                 raise self._hidden_unavailable(f"csp_{name}", _HIDDEN_DISABLED_OPERATIONS[name])
-            if not self.hidden_desktop.on_worker():
+            # Session management never touches a window from this thread (WM_CLOSE
+            # and the job reach CSP from anywhere), so it stays usable even when a
+            # call on the worker is stuck behind a hung CSP.
+            if name != "hidden_session_action" and not self.hidden_desktop.on_worker():
                 return self.hidden_desktop.call(self._invoke_hidden, operation, cancel_event, *args)
         return self._invoke_local(operation, cancel_event, *args)
 
@@ -468,16 +471,22 @@ class CspController:
         """Whether generic capture-bound input may run with this active window.
 
         The foreground backend requires the CSP main window itself.  On the hidden
-        desktop the captures compose every CSP window, so a dialog CSP draws itself
-        (the New dialog, its warnings) qualifies too; a standard #32770 dialog still
-        needs csp_native_file_dialog or csp_cancel.
+        desktop the captures compose every CSP window, so CSP's own New dialog
+        qualifies too (its owner sits outside the main window's chain).  Every
+        other dialog keeps its rule: a standard #32770 dialog needs
+        csp_native_file_dialog or csp_cancel, and CSP's warnings and prompts take
+        only csp_cancel there, since their profiled tools are disabled.
         """
         if foreground and foreground == main_hwnd:
             return True
         if not self.settings.hidden or not foreground or not win.window_belongs_to_main(foreground, main_hwnd):
             return False
         record = win._record_window(foreground)
-        return bool(record and record.visible and record.class_name != "#32770")
+        main = win._record_window(main_hwnd)
+        return bool(
+            record and main and record.visible and record.title == "New"
+            and record.class_name == main.class_name + win.NEW_DIALOG_CLASS_SUFFIX
+        )
 
     def _visible_standard_dialogs(self, record: win.WindowRecord) -> list[win.WindowRecord]:
         return [
@@ -1457,6 +1466,7 @@ class CspController:
                 return ok_result({"alreadyRunning": True, "backend": "hidden", "processId": started["processId"]})
             deadline = time.monotonic() + self.settings.hidden_desktop.ready_timeout_seconds
             ready_since = 0.0
+            last_extra: list[int] = []
             windows: list[win.WindowRecord] = []
             while time.monotonic() < deadline:
                 self._check_cancelled(state_change="possible")
@@ -1469,13 +1479,14 @@ class CspController:
                         details={"close": report},
                     )
                 windows = win.enum_csp_windows(self.settings.csp_executable)
-                # Ready once the main window is up and no other CSP window (the
-                # splash screen) has been visible for a second.
-                extra = [item for item in self.hidden_session.visible_windows()
-                         if not windows or item["hwnd"] != windows[0].hwnd]
-                if len(windows) == 1 and not extra:
+                # Ready once the main window is up and CSP's other windows have
+                # settled: none for a second (the splash screen is gone), or the same
+                # set for five seconds (floating palettes of the saved workspace).
+                extra = sorted(item["hwnd"] for item in self.hidden_session.visible_windows()
+                               if not windows or item["hwnd"] != windows[0].hwnd)
+                if len(windows) == 1 and extra == last_extra:
                     ready_since = ready_since or time.monotonic()
-                    if time.monotonic() - ready_since >= 1.0:
+                    if time.monotonic() - ready_since >= (5.0 if extra else 1.0):
                         return ok_result(
                             {
                                 "alreadyRunning": False,
@@ -1490,6 +1501,7 @@ class CspController:
                         )
                 else:
                     ready_since = 0.0
+                last_extra = extra
                 time.sleep(0.25)
             visible = self.hidden_session.visible_windows()
             report = self.hidden_session.close(force=True, reason="startupTimeout")
@@ -1516,6 +1528,11 @@ class CspController:
                               stage="validation")
         if action == "status":
             return ok_result(self.hidden_session.status())
+        if action == "close" and force:
+            # A forced close must work even while a stuck call holds the control lock.
+            result = self.hidden_session.close(force=True)
+            self._record_control_state_change()
+            return ok_result(result, state_change="confirmed")
         lock = self._locked()
         try:
             if action == "close":
@@ -1571,6 +1588,7 @@ class CspController:
             dialog = dialogs[0]
             time.sleep(0.3)
             win.validate_native_file_dialog(dialog.hwnd, "input")
+            self.hidden_session.note_paths([validated.path])
             validated = self.path_policy.validate(str(validated.path), "input")
             result = win.submit_native_file_dialog(
                 dialog.hwnd,
@@ -3805,6 +3823,8 @@ class CspController:
                     retryable=True,
                     recovery=["Inspect the still-open dialog and repeat preflight if needed"],
                 )
+            if self.hidden_session is not None:
+                self.hidden_session.note_paths([validated.path])
             try:
                 self._check_cancelled()
                 execution_input_tick = consumed_confirmation.last_input_tick

@@ -162,15 +162,18 @@ def main() -> int:
         time.sleep(1.5)
         before = run.capture("document")
 
-        run.command("selection.all")
-        time.sleep(0.8)
-        selected = run.capture("selected")
-        run.command("edit.undo")
+        # One approved sequence: a visible selection animates, so no capture taken
+        # while it shows could authorize the next input.
+        sequence = ["selection.all", "edit.undo"]
+        result = run.input_step(
+            "select-all-then-undo", "csp_run_command_sequence", {"command_ids": sequence},
+            lambda capture_id, token: run.call(run.controller.run_command_sequence, sequence, capture_id, token, 0),
+        )
         time.sleep(0.8)
         undone = run.capture("undone")
         run.note(
             "undo",
-            selectAllDifference=run.call(run.controller.compare_captures, before["captureId"], selected["captureId"])["result"],
+            completed=result["result"].get("completedCommands"),
             undoDifference=run.call(run.controller.compare_captures, before["captureId"], undone["captureId"])["result"],
         )
 
@@ -186,12 +189,14 @@ def main() -> int:
         if not close.get("closed"):
             run.note("close-prompt", windows=close.get("visibleWindows"))
             close = run.call(run.controller.hidden_session_action, "close", True)["result"]
-        restore = close.get("restore") or {}
+        # A launch that timed out has already closed CSP and restored the settings.
+        restore = (close.get("restore") if close.get("wasRunning") else session.last_restore) or {}
         run.note("closed", exitCode=close.get("exitCode"), restored=restore.get("restored"),
                  residual=restore.get("residualDifferenceCount"),
-                 differencesBefore=restore.get("differenceCountBefore"),
-                 registryValuesRestored=restore.get("registryValuesRestored"),
-                 unrestorable=restore.get("unrestorable"))
+                 revertedFiles=restore.get("revertedFiles"),
+                 registry={key: {name: len(items) for name, items in value.items()}
+                           for key, value in (restore.get("registry") or {}).items()},
+                 conflicts=restore.get("conflicts"), unrestorable=restore.get("unrestorable"))
         outcome["restore"] = restore
         run.controller.shutdown()
         if not args.keep_files:

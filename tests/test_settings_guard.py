@@ -26,12 +26,20 @@ class FakeRegistry:
     def delete_value(self, key: str, name: str) -> None:
         del self.tree[key][name]
 
+    def create_key(self, key: str) -> None:
+        self.tree.setdefault(key, {})
+
     def delete_key(self, key: str) -> None:
         for name in [item for item in self.tree if item == key or item.startswith(key + "\\")]:
             del self.tree[name]
 
 
 KEY = r"Software\Microsoft\Windows\CurrentVersion\Explorer\ComDlg32"
+
+
+def pidl(name: str) -> str:
+    """A stand-in for a shell item list that names a file, as dialog history does."""
+    return (b"\x14\x00" + name.encode("utf-16-le") + b"\x00\x00").hex()
 
 
 class SettingsGuardTests(unittest.TestCase):
@@ -82,10 +90,13 @@ class SettingsGuardTests(unittest.TestCase):
         catalog.parent.mkdir(parents=True)
         catalog.write_text("<catalog/>", encoding="utf-8")
         self.boot.unlink()
-        self.registry.set_value(KEY + r"\OpenSavePidlMRU\png", "1", 3, "ccdd")
+        self.guard.add_markers(["hidden-test.png", "hidden-test.clip"])
+        self.registry.set_value(KEY + r"\OpenSavePidlMRU\png", "1", 3, pidl("hidden-test.png"))
         self.registry.set_value(KEY + r"\OpenSavePidlMRU\png", "MRUListEx", 3, "0100000000000000ffffffff")
-        self.registry.set_value(KEY + r"\OpenSavePidlMRU\clip", "0", 3, "eeff")
-        self.registry.delete_value(KEY, "Flag")
+        self.registry.set_value(KEY + r"\OpenSavePidlMRU\clip", "0", 3, pidl("hidden-test.clip"))
+        self.registry.set_value(KEY + r"\LastVisitedPidlMRU", "0", 3, pidl("CLIPStudioPaint.exe"))
+        # Another program's dialog during the session: left alone.
+        self.registry.set_value(KEY + r"\OpenSavePidlMRU\txt", "0", 3, pidl("notes.txt"))
 
         difference = self.guard.compare()
         self.assertGreater(self.guard.difference_count(difference), 0)
@@ -96,10 +107,52 @@ class SettingsGuardTests(unittest.TestCase):
         self.assertEqual(self.khc.read_bytes(), b"bindings v1")
         self.assertEqual(self.boot.read_bytes(), b"7")
         self.assertFalse((self.documents / "CLIPStudioCommon" / "Document").exists())
-        self.assertEqual(self.registry.tree, before_registry)
+        expected = copy.deepcopy(before_registry)
+        expected[KEY + r"\OpenSavePidlMRU\txt"] = {"0": (3, pidl("notes.txt"))}
+        self.assertEqual(self.registry.tree, expected)
+        self.assertIn(KEY + r"\OpenSavePidlMRU\txt\0", report["registry"][KEY]["leftForOtherPrograms"])
         # A clean restore deletes the snapshot: it holds the user's login database.
         self.assertEqual(self.guard.pending_snapshots(), [])
         self.assertFalse(any(self.snapshots.iterdir()))
+
+    def test_changes_made_after_the_session_are_conflicts_and_left_alone(self) -> None:
+        self.guard.snapshot()
+        self.khc.write_bytes(b"written by the hidden session")
+        self.boot.write_bytes(b"8")
+        self.guard.record_end_state()  # the hidden CSP has exited
+        # Then a CSP the user started writes the same file before the restore.
+        self.khc.write_bytes(b"written by the user's own CSP")
+        report = self.guard.restore()
+        self.assertFalse(report["restored"])
+        self.assertIn("0-CELSYS/CLIPStudioPaintVer1_5_0/Shortcut/default.khc", report["conflicts"])
+        self.assertEqual(self.khc.read_bytes(), b"written by the user's own CSP")
+        self.assertEqual(self.boot.read_bytes(), b"7")  # the session's own change is reverted
+        self.assertEqual(len(self.guard.pending_snapshots()), 1)
+
+    def test_snapshot_must_match_the_configured_roots(self) -> None:
+        self.guard.snapshot()
+        moved = SettingsGuard(
+            [GuardRoot("0-CELSYS", self.roaming), GuardRoot("1-CELSYS", self.documents)],
+            self.snapshots, registry=self.registry, registry_keys=(KEY,),
+        )
+        moved.adopt(self.guard.pending_snapshots()[0])
+        with self.assertRaises(RuntimeError):
+            moved.restore()
+        self.assertEqual(self.khc.read_bytes(), b"bindings v1")
+
+    def test_failed_snapshot_leaves_nothing_pending(self) -> None:
+        class Broken(FakeRegistry):
+            def read_tree(self, key):
+                raise OSError("registry unavailable")
+
+        guard = SettingsGuard(self.guard.roots, self.snapshots, registry=Broken({}), registry_keys=(KEY,))
+        with self.assertRaises(OSError):
+            guard.snapshot()
+        self.assertEqual(guard.pending_snapshots(), [])
+        self.assertFalse(any(self.snapshots.iterdir()))
+        (self.snapshots / "unrelated").mkdir()
+        (self.snapshots / "unrelated" / PENDING_MARKER).write_text("x", encoding="utf-8")
+        self.assertEqual(guard.pending_snapshots(), [])
 
     def test_reference_only_change_is_reported_and_the_snapshot_kept(self) -> None:
         self.guard.snapshot()

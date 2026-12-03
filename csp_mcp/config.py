@@ -430,7 +430,11 @@ def load_settings() -> Settings:
     backend = raw.get("backend", "foreground")
     if not isinstance(backend, str) or backend not in BACKENDS:
         raise RuntimeError("backend must be \"foreground\" or \"hidden\"")
-    hidden_desktop = _hidden_desktop_settings(raw.get("hidden_desktop"), shortcut_profile_files, roots)
+    # The foreground backend never reads hidden_desktop, so it is not validated there.
+    hidden_desktop = (
+        _hidden_desktop_settings(raw.get("hidden_desktop"), shortcut_profile_files, roots)
+        if backend == "hidden" else None
+    )
     if backend == "hidden" and hidden_desktop is None:
         raise RuntimeError("The hidden backend needs a CSP settings folder to guard")
 
@@ -541,18 +545,26 @@ def _hidden_desktop_settings(
             raise RuntimeError("Every hidden_desktop settings root must be absolute and not a volume root")
         if spec.path.name.casefold() not in HIDDEN_SETTINGS_ROOT_NAMES:
             raise RuntimeError("A hidden_desktop settings root must be a CELSYS, CELSYS_EN, or CELSYSUserData folder")
-    normalized = [os.path.normcase(os.path.abspath(str(spec.path))) for spec in specs]
-    if len(set(normalized)) != len(normalized):
-        raise RuntimeError("hidden_desktop settings roots must be unique")
-    snapshot_norm = os.path.normcase(os.path.abspath(str(snapshot_dir)))
-    others = normalized + [os.path.normcase(os.path.abspath(str(root.path))) for root in path_roots]
-    for other in others:
+    def overlaps(left: str, right: str) -> bool:
         try:
-            common = os.path.normcase(os.path.commonpath([snapshot_norm, other]))
+            common = os.path.normcase(os.path.commonpath([left, right]))
         except ValueError:
-            continue
-        if common in {snapshot_norm, other}:
-            raise RuntimeError("hidden_desktop.snapshot_dir must not overlap a settings root or a path root")
+            return False
+        return common in {left, right}
+
+    normalized = [os.path.normcase(os.path.abspath(str(spec.path))) for spec in specs]
+    # A restore moves away files CSP added under a settings root, so nothing else
+    # (another settings root, a path root holding saved documents) may live inside one.
+    for index, left in enumerate(normalized):
+        for right in normalized[index + 1:]:
+            if overlaps(left, right):
+                raise RuntimeError("hidden_desktop settings roots must not duplicate or contain one another")
+    path_root_norms = [os.path.normcase(os.path.abspath(str(root.path))) for root in path_roots]
+    if any(overlaps(left, right) for left in normalized for right in path_root_norms):
+        raise RuntimeError("A path root must not overlap a hidden_desktop settings root")
+    snapshot_norm = os.path.normcase(os.path.abspath(str(snapshot_dir)))
+    if any(overlaps(snapshot_norm, other) for other in normalized + path_root_norms):
+        raise RuntimeError("hidden_desktop.snapshot_dir must not overlap a settings root or a path root")
 
     return HiddenDesktopSettings(
         snapshot_dir=snapshot_dir,

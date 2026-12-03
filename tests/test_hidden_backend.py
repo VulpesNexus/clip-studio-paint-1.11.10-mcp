@@ -62,6 +62,12 @@ class FakeGuard:
         self.snapshot_dir = Path("snap-1")
         return {"snapshotId": "snap-1", "copiedFiles": 3, "recordedFiles": 9}
 
+    def record_end_state(self) -> None:
+        self.end_recorded = True
+
+    def add_markers(self, names) -> None:
+        self.markers = list(names)
+
     def restore(self):
         self.restores += 1
         self.snapshot_dir = None
@@ -89,6 +95,13 @@ class FakeDesktop:
 
 
 class HiddenSessionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.closes: list[int] = []
+        patcher = patch.object(hb.user32, "PostMessageW",
+                               side_effect=lambda hwnd, message, wparam, lparam: self.closes.append(hwnd) or 1)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def make(self, processes):
         self.processes = processes
         self.guard = FakeGuard()
@@ -101,7 +114,8 @@ class HiddenSessionTests(unittest.TestCase):
 
         session = hb.HiddenSession(Path("CLIPStudioPaint.exe"), FakeDesktop(), self.guard,
                                    processes=lambda: list(self.processes), process_factory=factory)
-        session.main_window = lambda: 0  # type: ignore[method-assign]
+        session.main_window = lambda: 77  # type: ignore[method-assign]
+        session.tree_wait_seconds = 0
         return session
 
     def test_start_refuses_while_any_csp_process_exists(self) -> None:
@@ -138,7 +152,9 @@ class HiddenSessionTests(unittest.TestCase):
         finally:
             session._stop_monitor()
         self.assertTrue(report["closed"])
+        self.assertEqual(self.closes, [77])  # WM_CLOSE to CSP's main window
         self.assertTrue(report["restore"]["restored"])
+        self.assertTrue(self.guard.end_recorded)
         self.assertEqual(self.guard.restores, 1)
         self.assertEqual(session.state, "idle")
         self.assertTrue(self.created[0].released)
@@ -173,7 +189,11 @@ class HiddenSessionTests(unittest.TestCase):
         self.assertIn("foreignCsp", [item["event"] for item in session.events])
         with self.assertRaises(BridgeError):
             session.restore_pending()
+        # Server exit leaves a deferred restore pending: it never runs unattended.
         self.processes = []
+        session.shutdown()
+        self.assertEqual(self.guard.restores, 0)
+        self.assertEqual(session.state, "restorePending")
         self.assertTrue(session.restore_pending()["restored"])
         self.assertEqual(session.state, "idle")
 
@@ -279,6 +299,15 @@ class PostedInputTests(unittest.TestCase):
         self.assertTrue(all(w == hb.MK_LBUTTON for _h, m, w, _l in self.posted[2:-1] if m == hb.WM_MOUSEMOVE))
         self.assertEqual(self.posted[-1][3], (150 << 16) | 200)
 
+    def test_key_up_follows_the_focus_when_the_key_down_closed_its_window(self) -> None:
+        hb.user32.PostMessageW.side_effect = lambda hwnd, message, wparam, lparam: (
+            self.posted.append((hwnd, message, wparam, lparam)) or (0 if (hwnd, message) == (200, hb.WM_KEYUP) else 1))
+        hb.user32.IsWindow.return_value = 0
+        hb.user32.GetFocus.side_effect = [200, 200, 210]
+        win.send_chord(["ENTER"])
+        self.assertEqual([(hwnd, message) for hwnd, message, _w, _l in self.posted],
+                         [(200, hb.WM_KEYDOWN), (200, hb.WM_KEYUP), (210, hb.WM_KEYUP)])
+
     def test_unverified_input_is_refused(self) -> None:
         cases = [
             lambda: win.send_unicode_text("abc"),
@@ -323,6 +352,29 @@ class PostedInputTests(unittest.TestCase):
         self.assertEqual(self.states[-1][0x11], 0)
         self.assertFalse(self.hooks._holding())
         self.assertEqual(self.hooks._attached_thread, 0)
+
+
+class CspWindowClassTests(unittest.TestCase):
+    def test_only_csp_classes_and_standard_dialogs_count(self) -> None:
+        self.assertTrue(hb.is_csp_class("742DEA58-ED6B-4402-BC11-20DFC6D08040"))
+        self.assertTrue(hb.is_csp_class("742DEA58-ED6B-4402-BC11-20DFC6D08040-6571DDC4-B3AA-45e4-9D35-57C0C1E90AD5"))
+        self.assertTrue(hb.is_csp_class("#32770"))
+        for name in ("UAC_InputIndicatorOverlayWnd", "UAC Input Indicator", "SysShadow", "IME", ""):
+            with self.subTest(name=name):
+                self.assertFalse(hb.is_csp_class(name))
+
+    def test_input_indicator_windows_in_csp_process_are_not_csp_windows(self) -> None:
+        hooks = hb.HiddenHooks(FakeDesktop(), SimpleNamespace(pid=4242, main_window=lambda: 1))  # type: ignore[arg-type]
+        classes = {1: "742DEA58-ED6B-4402-BC11-20DFC6D08040", 2: "UAC Input Indicator", 3: "#32770"}
+        with (
+            patch.object(hb, "_pid_of", return_value=4242),
+            patch.object(hb, "_class", side_effect=lambda hwnd: classes[hwnd]),
+            patch.object(hb.user32, "GetAncestor", side_effect=lambda hwnd, flag: hwnd),
+        ):
+            self.assertTrue(hooks.window_belongs_to_main(3, 1))
+            self.assertFalse(hooks.window_belongs_to_main(2, 1))
+            with patch.object(hooks.desktop, "windows", return_value=[2, 1, 3]):
+                self.assertEqual(hooks.own_windows(), [1, 3])
 
 
 class HookGuardTests(unittest.TestCase):
@@ -398,27 +450,28 @@ class HiddenControllerTests(unittest.TestCase):
         self.assertEqual(calls, [self.controller._invoke_hidden])
         self.controller._hidden_hooks.reset_input.assert_called_once()
 
-    def test_own_dialogs_take_generic_input_only_in_hidden_mode(self) -> None:
-        dialog = SimpleNamespace(visible=True, class_name="742DEA58-ED6B-4402-BC11-20DFC6D08040-6571DDC4")
-        standard = SimpleNamespace(visible=True, class_name="#32770")
+    def test_only_the_new_dialog_takes_generic_input_in_hidden_mode(self) -> None:
+        main_class = "742DEA58-ED6B-4402-BC11-20DFC6D08040"
+        main = SimpleNamespace(visible=True, class_name=main_class, title="CLIP STUDIO PAINT")
+        dialog = SimpleNamespace(visible=True, class_name=main_class + win.NEW_DIALOG_CLASS_SUFFIX, title="New")
+        warning = SimpleNamespace(visible=True, class_name=main_class + "-1234", title="CLIP STUDIO PAINT EX")
+        standard = SimpleNamespace(visible=True, class_name="#32770", title="Save as")
+        records = {10: main, 20: dialog, 30: warning, 40: standard}
         with (
             patch.object(win, "window_belongs_to_main", return_value=True),
-            patch.object(win, "_record_window", return_value=dialog),
+            patch.object(win, "_record_window", side_effect=lambda hwnd: records[hwnd]),
         ):
+            self.assertFalse(self.controller._generic_input_foreground_ok(30, 10))
+            self.assertFalse(self.controller._generic_input_foreground_ok(40, 10))
             self.assertTrue(self.controller._generic_input_foreground_ok(20, 10))
             self.assertTrue(self.controller._generic_input_foreground_ok(10, 10))
             self.assertFalse(self.controller._generic_input_foreground_ok(0, 10))
-        with (
-            patch.object(win, "window_belongs_to_main", return_value=True),
-            patch.object(win, "_record_window", return_value=standard),
-        ):
-            self.assertFalse(self.controller._generic_input_foreground_ok(20, 10))
         with patch.object(win, "window_belongs_to_main", return_value=False):
             self.assertFalse(self.controller._generic_input_foreground_ok(20, 10))
         self.controller.settings = replace(self.controller.settings, backend="foreground")
         with (
             patch.object(win, "window_belongs_to_main", return_value=True),
-            patch.object(win, "_record_window", return_value=dialog),
+            patch.object(win, "_record_window", side_effect=lambda hwnd: records[hwnd]),
         ):
             self.assertFalse(self.controller._generic_input_foreground_ok(20, 10))
 
