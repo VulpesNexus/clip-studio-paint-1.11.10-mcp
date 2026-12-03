@@ -11,6 +11,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
+import _tracked_config  # noqa: F401  (before csp_mcp: pins the tracked config)
 from csp_mcp.controller import CaptureEntry, CspController
 from csp_mcp.errors import BridgeError
 from csp_mcp.win32_backend import CaptureData, WindowRecord

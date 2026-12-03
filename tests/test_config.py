@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import _tracked_config  # noqa: F401  (before csp_mcp: pins the tracked config)
 from csp_mcp import config as config_module
 from csp_mcp.config import load_auto_actions, load_commands, load_settings
 from csp_mcp.controller import validate_registry_entry

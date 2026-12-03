@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, patch
 
 from PIL import Image
 
+import _tracked_config  # noqa: F401  (before csp_mcp: pins the tracked config)
 from csp_mcp import hidden_backend as hb
 from csp_mcp import win32_backend as win
 from csp_mcp.controller import CspController

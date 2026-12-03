@@ -7,6 +7,7 @@ import time
 import unittest
 from pathlib import Path
 
+import _tracked_config  # noqa: F401  (before csp_mcp: pins the tracked config)
 from csp_mcp.settings_guard import GuardRoot, SettingsGuard, PENDING_MARKER
 
 

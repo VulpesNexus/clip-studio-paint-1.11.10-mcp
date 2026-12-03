@@ -10,6 +10,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
+import _tracked_config  # noqa: F401  (before csp_mcp: pins the tracked config)
 from csp_mcp import config as config_module
 from csp_mcp import shortcuts
 from csp_mcp.config import PinnedFile, load_commands, load_settings

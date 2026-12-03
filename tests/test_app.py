@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from mcp.types import ImageContent, TextContent
 
+import _tracked_config  # noqa: F401  (before csp_mcp: pins the tracked config)
 from csp_mcp import app
 
 

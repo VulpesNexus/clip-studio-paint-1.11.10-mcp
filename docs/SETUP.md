@@ -28,6 +28,8 @@ The CST-conversion tools need two optional path roots that *configure.ps1* does 
 | `cst_copy` | *.workspace\csps-cst-working-2026-10-14* in the folder that contains the checkout | read/write |
 | `cst_ascii_copy` | *csps-cst-ascii-20261014* directly in *%TEMP%*, an ASCII-only path; only together with `cst_copy` | read/write |
 
+Both are scratch copies, and Windows empties *%TEMP%* from time to time. A configured optional root whose folder is gone is dropped at startup with a note on standard error, and `cst_ascii_copy` goes with a missing `cst_copy`: the server starts with the CST tools unavailable instead of stopping at import. A root that exists but sits at the wrong location is still refused.
+
 *csp_mcp/config.py* is authoritative for which root ids exist, their read/write policy, and these exact locations; *scripts/security-acl.ps1* applies the same id and read/write rules, and a unit test fails if the two drift apart. Any other id is refused.
 
 At runtime, configuration resolves in this order: the absolute path in `CSP_MCP_CONFIG`, then *config/config.local.json*, then the tracked template *config/config.json*, which is not a ready-to-trust machine profile.
@@ -51,6 +53,8 @@ $Python = Join-Path $PWD '.venv\Scripts\python.exe'
 & $Python -X utf8 -m unittest discover -s tests -p 'test_*.py' -v
 & $Python -X utf8 .\tests\smoke_stdio.py
 ```
+
+The unit tests always load the tracked *config/config.json*, never *config/config.local.json*: every test module first imports *tests/_tracked_config.py*, so a machine configured for the hidden-desktop backend runs the same tests as any other. Import it in any new test module before `csp_mcp`.
 
 Compilation and unit tests run in GitHub Actions on Windows with Python 3.13 and 3.14. The stdio smoke test also needs a valid local configuration and a running CSP 1.11.10, so hosted CI skips it.
 

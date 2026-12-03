@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import _tracked_config  # noqa: F401  (before csp_mcp: pins the tracked config)
 from csp_mcp.config import load_settings
 from csp_mcp.errors import BridgeError
 from csp_mcp.policy import PathPolicy

@@ -2,6 +2,7 @@ from dataclasses import replace
 import unittest
 from unittest.mock import patch
 
+import _tracked_config  # noqa: F401  (before csp_mcp: pins the tracked config)
 from csp_mcp import win32_backend as backend
 from csp_mcp.config import load_settings
 from csp_mcp.controller import CspController
