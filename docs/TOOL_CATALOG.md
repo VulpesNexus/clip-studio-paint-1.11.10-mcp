@@ -1,6 +1,6 @@
 # Tool catalog
 
-The server defines 53 tools, all scoped to Clip Studio Paint. A running MCP process must reconnect before it exposes newly added tools.
+The server defines 54 tools, all scoped to Clip Studio Paint. A running MCP process must reconnect before it exposes newly added tools.
 
 ## Read-only inspection
 
@@ -28,7 +28,8 @@ The server defines 53 tools, all scoped to Clip Studio Paint. A running MCP proc
 
 | Tool | What it does |
 |---|---|
-| `csp_launch` | Launches the pinned CSP executable |
+| `csp_launch` | Launches the pinned CSP executable; with the hidden backend, on a private desktop after a settings snapshot |
+| `csp_hidden_session` | Hidden backend only: session status, closing CSP with the settings restore, and recovery of a snapshot an interrupted session left |
 | `csp_focus` | Restores and focuses CSP |
 | `csp_window_action` | Restore, maximize, or minimize |
 | `csp_wait_visual_change` | Waits for a capture to reach a change threshold |
@@ -72,10 +73,13 @@ The server defines 53 tools, all scoped to Clip Studio Paint. A running MCP proc
 | `csp_file_info` | Size, timestamps, and SHA-256 |
 | `csp_scan_exports` | Finds exports changed after a given time |
 | `csp_wait_for_file` | Waits until an output is non-empty and stable |
-| `csp_open_document` | Asks the pinned CSP executable to open an allowlisted file; proves dispatch and window evidence only, so confirm the actual tab or import with a capture |
+| `csp_open_document` | Asks the pinned CSP executable to open an allowlisted file (with the hidden backend, through *Ctrl+O* and the *Open* dialog instead); proves dispatch and window evidence only, so confirm the actual tab or import with a capture |
 | `csp_native_file_dialog` | Fills or submits a native file dialog with a token bound to the exact path, intent, submit flag, and dialog HWND |
 
 ## Boundaries
+
+With the hidden backend, `csp_scroll`, `csp_type_text`, `csp_window_action`, and the profiled New-dialog, page-copy, and CST tools are disabled; see [hidden-desktop mode](HIDDEN_DESKTOP.md).
+
 
 The primitives cover visible windows, captures, limited keyboard and mouse input, registered commands and Auto Actions, and allowlisted file exchange. Ordinary atomic input tools pass through Codex's approval layer and require an exact, single-use token from `csp_preflight`. The dedicated New-dialog icon route has its own exact preflight and capture; its expanded-dialog Escape route is limited to one recovery key.
 

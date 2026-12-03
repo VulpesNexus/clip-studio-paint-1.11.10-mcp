@@ -32,6 +32,37 @@ from .errors import BridgeError
 Image.MAX_IMAGE_PIXELS = 50_000_000
 
 
+# Set by csp_mcp.hidden_backend while the hidden-desktop backend is active.  When
+# it is None, every function below works on the visible desktop exactly as before;
+# when set, the primitives that read or act on the visible desktop (foreground,
+# input state, SendInput, screen capture, focus) defer to it instead.
+_HIDDEN: Any = None
+
+
+def set_hidden_hooks(hooks: Any) -> None:
+    global _HIDDEN
+    _HIDDEN = hooks
+
+
+def hidden_active() -> bool:
+    return _HIDDEN is not None
+
+
+def _hidden_unsupported(message: str) -> BridgeError:
+    return BridgeError(
+        "E_CAPABILITY_UNAVAILABLE",
+        message,
+        details={"backend": "hidden"},
+        recovery=["Use a tool verified in hidden-desktop mode (docs/HIDDEN_DESKTOP.md)"],
+    )
+
+
+def _grab(rect: tuple[int, int, int, int]) -> Image.Image:
+    if _HIDDEN is not None:
+        return _HIDDEN.grab(rect)
+    return ImageGrab.grab(bbox=rect, all_screens=True)
+
+
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 wintrust = ctypes.WinDLL("wintrust", use_last_error=True)
@@ -444,12 +475,20 @@ def _record_window(hwnd: int) -> WindowRecord | None:
 def enum_csp_windows(expected_executable: Path, *, include_dialogs: bool = False) -> list[WindowRecord]:
     expected = os.path.normcase(os.path.abspath(str(expected_executable)))
     records: list[WindowRecord] = []
+    # On the hidden backend this runs on the worker thread, so EnumWindows lists
+    # the hidden desktop, and only the CSP that the session started counts.
+    hidden_pid = None
+    if _HIDDEN is not None:
+        _HIDDEN.check_thread()
+        hidden_pid = _HIDDEN.pid
 
     def callback(hwnd: int, _: Any) -> bool:
         record = _record_window(hwnd)
         if record is None:
             return True
         if os.path.normcase(os.path.abspath(record.executable)) != expected:
+            return True
+        if hidden_pid is not None and record.pid != hidden_pid:
             return True
         if not record.visible and not record.minimized:
             return True
@@ -484,6 +523,8 @@ def choose_csp_window(expected_executable: Path, hwnd: int | None = None) -> Win
 
 
 def foreground_window() -> int:
+    if _HIDDEN is not None:
+        return _HIDDEN.foreground_window()
     return int(win32gui.GetForegroundWindow() or 0)
 
 
@@ -517,6 +558,8 @@ def root_owner_window(hwnd: int) -> int:
 
 def window_belongs_to_main(hwnd: int, main_hwnd: int) -> bool:
     """Bind a child or owned popup to one exact CSP main window."""
+    if _HIDDEN is not None:
+        return _HIDDEN.window_belongs_to_main(hwnd, main_hwnd)
     return bool(hwnd and main_hwnd and root_owner_window(hwnd) == int(main_hwnd))
 
 
@@ -653,7 +696,7 @@ def capture_cst_conversion_warning(warning: WindowRecord) -> CaptureData:
     if (warning.rect[2] - warning.rect[0], warning.rect[3] - warning.rect[1]) != CST_CONVERSION_WARNING_SIZE:
         raise BridgeError("E_POLICY_DENIED", "CST warning layout changed", stage="validation")
     assert_new_dialog_visible(warning)
-    image = ImageGrab.grab(bbox=warning.rect, all_screens=True)
+    image = _grab(warning.rect)
     assert_new_dialog_visible(warning)
     output = io.BytesIO()
     image.save(output, format="PNG", optimize=True)
@@ -731,7 +774,7 @@ def capture_cst_story_folder_dialog(dialog: WindowRecord) -> CaptureData:
     if (dialog.rect[2] - dialog.rect[0], dialog.rect[3] - dialog.rect[1]) != CST_STORY_FOLDER_SIZE:
         raise BridgeError("E_POLICY_DENIED", "Story-folder layout changed", stage="validation")
     assert_new_dialog_visible(dialog)
-    image = ImageGrab.grab(bbox=dialog.rect, all_screens=True)
+    image = _grab(dialog.rect)
     assert_new_dialog_visible(dialog)
     output = io.BytesIO()
     image.save(output, format="PNG", optimize=True)
@@ -916,6 +959,11 @@ def inspect_expanded_new_dialog_overlaps(
 
 
 def _assert_new_dialog_visible_impl(dialog: WindowRecord) -> None:
+    if _HIDDEN is not None:
+        # Captures compose CSP's own windows only; nothing else can paint into them.
+        if foreground_window() != dialog.hwnd or _pid_for_window(dialog.hwnd) != dialog.pid:
+            raise BridgeError("E_USER_INTERRUPTED", "New dialog focus or process changed", retryable=True)
+        return
     if foreground_window() != dialog.hwnd or _pid_for_window(dialog.hwnd) != dialog.pid:
         raise BridgeError("E_USER_INTERRUPTED", "New dialog focus or process changed", retryable=True)
     left, top, right, bottom = dialog.rect
@@ -958,7 +1006,7 @@ def assert_new_dialog_visible(dialog: WindowRecord) -> None:
 
 def capture_new_dialog(dialog: WindowRecord) -> CaptureData:
     assert_new_dialog_visible(dialog)
-    image = ImageGrab.grab(bbox=dialog.rect, all_screens=True)
+    image = _grab(dialog.rect)
     assert_new_dialog_visible(dialog)
     output = io.BytesIO()
     image.save(output, format="PNG", optimize=True)
@@ -976,7 +1024,7 @@ def capture_page_copy_warning(warning: WindowRecord) -> CaptureData:
     if (warning.rect[2] - warning.rect[0], warning.rect[3] - warning.rect[1]) != PAGE_COPY_WARNING_SIZE:
         raise BridgeError("E_POLICY_DENIED", "Page-copy warning layout changed", stage="validation")
     assert_new_dialog_visible(warning)
-    image = ImageGrab.grab(bbox=warning.rect, all_screens=True)
+    image = _grab(warning.rect)
     assert_new_dialog_visible(warning)
     output = io.BytesIO()
     image.save(output, format="PNG", optimize=True)
@@ -1136,6 +1184,8 @@ def assert_foreground_target(record: WindowRecord) -> None:
 
 
 def window_at_point(x: int, y: int) -> int:
+    if _HIDDEN is not None:
+        return _HIDDEN.window_at_point(x, y)
     user32.WindowFromPoint.restype = wt.HWND
     return int(user32.WindowFromPoint(POINT(x, y)) or 0)
 
@@ -1188,6 +1238,12 @@ def assert_capture_target_visible(
 ) -> tuple[int, ...]:
     """Refuse a capture anything else could paint into; return allowlisted overlays skipped."""
     assert_foreground_target(record)
+    if _HIDDEN is not None:
+        # The hidden capture composes CSP's own windows with PrintWindow, so no
+        # other window can paint into it: the occlusion checks do not apply.
+        if rect[2] - rect[0] <= 0 or rect[3] - rect[1] <= 0:
+            raise BridgeError("E_CAPABILITY_UNAVAILABLE", "CSP capture rectangle is empty")
+        return ()
     skipped: list[int] = []
     left, top, right, bottom = rect
     width = right - left
@@ -1265,7 +1321,8 @@ def capture_readiness(
     if record.minimized:
         return False, "E_CAPABILITY_UNAVAILABLE:minimized"
     try:
-        assert_capture_target_visible(record, _clip_to_virtual_screen(record.rect), ignored_overlays)
+        rect = record.rect if _HIDDEN is not None else _clip_to_virtual_screen(record.rect)
+        assert_capture_target_visible(record, rect, ignored_overlays)
         return True, None
     except BridgeError as exc:
         return False, exc.code
@@ -1350,6 +1407,13 @@ def focus_window(
         expected=expected,
         expected_input_tick=expected_input_tick,
     )
+    if _HIDDEN is not None:
+        # Nothing to bring forward: the hidden desktop is never shown, and posted
+        # input reaches CSP's own active window.  Never change any focus.
+        record = _record_window(hwnd)
+        if record is None:
+            raise BridgeError("E_WINDOW_NOT_FOUND", "CSP window disappeared", retryable=True)
+        return record
     if restore and win32gui.IsIconic(hwnd):
         win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
         time.sleep(0.25)
@@ -1402,6 +1466,8 @@ def set_window_state(
     }
     if action not in mapping:
         raise BridgeError("E_POLICY_DENIED", "Window action must be restore, maximize, or minimize", stage="validation")
+    if _HIDDEN is not None:
+        raise _hidden_unsupported("Window state changes are not available in hidden-desktop mode")
     _assert_window_side_effect_preconditions(
         hwnd,
         expected=expected,
@@ -1425,6 +1491,8 @@ class LASTINPUTINFO(ctypes.Structure):
 
 
 def get_last_input() -> tuple[int, int]:
+    if _HIDDEN is not None:
+        return _HIDDEN.get_last_input()
     info = LASTINPUTINFO()
     info.cbSize = ctypes.sizeof(LASTINPUTINFO)
     if not user32.GetLastInputInfo(ctypes.byref(info)):
@@ -1467,6 +1535,8 @@ def pressed_input_keys() -> list[dict[str, int | str]]:
     complete public VK range prevents MCP chords from combining with that held
     key and also makes an abandoned synthetic key-down fail closed.
     """
+    if _HIDDEN is not None:
+        return _HIDDEN.pressed_input_keys()
     pressed: list[dict[str, int | str]] = []
     for code in range(0x01, 0xFF):
         if user32.GetAsyncKeyState(code) & 0x8000:
@@ -1511,6 +1581,8 @@ def _clip_to_virtual_screen(rect: tuple[int, int, int, int]) -> tuple[int, int, 
 
 def rect_fully_inside_virtual_screen(rect: tuple[int, int, int, int]) -> bool:
     """Whether screenshot coordinates and full-window input coordinates share one origin."""
+    if _HIDDEN is not None:
+        return True  # hidden captures and posted input both use window coordinates
     try:
         return _clip_to_virtual_screen(rect) == rect
     except BridgeError:
@@ -1593,10 +1665,12 @@ def capture_window(
             "CSP is minimized; restore it before capture",
             retryable=True,
         )
-    rect = _clip_to_virtual_screen(record.rect)
+    rect = record.rect if _HIDDEN is not None else _clip_to_virtual_screen(record.rect)
     assert_capture_target_visible(record, rect, ignored_overlays)
     try:
-        image = ImageGrab.grab(bbox=rect, all_screens=True)
+        image = _grab(rect)
+    except BridgeError:
+        raise
     except Exception as exc:
         raise BridgeError("E_CAPABILITY_UNAVAILABLE", f"Window capture failed: {exc}", retryable=True) from exc
     skipped = assert_capture_target_visible(record, rect, ignored_overlays)
@@ -1764,6 +1838,10 @@ def validate_keys(keys: Iterable[str]) -> list[str]:
 def _send(inputs: list[INPUT]) -> None:
     if not inputs:
         return
+    if _HIDDEN is not None:
+        # Never SendInput in hidden mode: it would reach the user's desktop.
+        _HIDDEN.send_inputs(inputs)
+        return
     array_type = INPUT * len(inputs)
     sent = user32.SendInput(len(inputs), array_type(*inputs), ctypes.sizeof(INPUT))
     if sent != len(inputs):
@@ -1863,6 +1941,8 @@ def send_unicode_text(
     batch_units: int = 32,
     expected_last_input_tick: int | None = None,
 ) -> None:
+    if _HIDDEN is not None:
+        raise _hidden_unsupported("csp_type_text is disabled in hidden-desktop mode: typed text and IME input were not verified there")
     encoded = text.encode("utf-16-le")
     units = [int.from_bytes(encoded[i:i + 2], "little") for i in range(0, len(encoded), 2)]
     completed_units = 0
@@ -1949,6 +2029,9 @@ def send_unicode_text(
 
 
 def release_all_inputs() -> None:
+    if _HIDDEN is not None:
+        _HIDDEN.reset_input()
+        return
     key_inputs = [_key(code, True) for code in (VK["CTRL"], VK["SHIFT"], VK["ALT"], 0x5B, 0x5C)]
     mouse_inputs = [
         INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(0, 0, 0, MOUSEEVENTF_LEFTUP, 0, 0)),
@@ -2019,6 +2102,8 @@ def click_pointer(
     }
     if button not in flags or count not in {1, 2}:
         raise BridgeError("E_POLICY_DENIED", "Invalid mouse button or click count", stage="validation")
+    if _HIDDEN is not None and (button != "left" or count != 1):
+        raise _hidden_unsupported("Only single left-button clicks are available in hidden-desktop mode")
     down, up = flags[button]
     completed = 0
     if cancel_event is not None and cancel_event.is_set():
@@ -2097,6 +2182,8 @@ def drag_pointer(
     }
     if button not in flags:
         raise BridgeError("E_POLICY_DENIED", "Invalid drag button", stage="validation")
+    if _HIDDEN is not None and button != "left":
+        raise _hidden_unsupported("Only left-button drags are available in hidden-desktop mode")
     duration = max(0.05, duration)
     steps = max(2, min(240, round(duration * 60)))
     down, up = flags[button]
@@ -2185,6 +2272,8 @@ def scroll_pointer(
 ) -> None:
     if delta == 0 or abs(delta) > 20:
         raise BridgeError("E_POLICY_DENIED", "Scroll delta must be between -20 and 20, excluding zero", stage="validation")
+    if _HIDDEN is not None:
+        raise _hidden_unsupported("csp_scroll is disabled in hidden-desktop mode: the mouse wheel was not verified there")
     if target is not None:
         assert_point_target(target, x, y)
     _assert_initial_input_authority(target, expected_last_input_tick)
@@ -2367,6 +2456,94 @@ def validate_native_file_dialog(dialog_hwnd: int, intent: str | None = None) -> 
     }
 
 
+# CSP 1.11.10's Save As file-type list, in its English interface; verified on the
+# hidden desktop for CLIP STUDIO FORMAT and PNG on 2026-12-04.
+_SAVE_AS_TYPE_LABELS = {
+    ".clip": "CLIP STUDIO FORMAT",
+    ".png": "PNG",
+    ".jpg": "JPEG",
+    ".jpeg": "JPEG",
+    ".bmp": "BMP",
+    ".tif": "TIFF",
+    ".tiff": "TIFF",
+    ".tga": "Targa",
+    ".psd": "Photoshop Document",
+    ".psb": "Photoshop Big Document",
+}
+CB_GETCOUNT, CB_GETCURSEL, CB_GETLBTEXT, CB_GETLBTEXTLEN, CB_SETCURSEL = 0x0146, 0x0147, 0x0148, 0x0149, 0x014E
+CBN_SELCHANGE = 1
+
+
+def _send_timeout(hwnd: int, message: int, wparam: int = 0, lparam: int = 0) -> int:
+    result = ctypes.c_size_t()
+    if not user32.SendMessageTimeoutW(
+        hwnd, message, wparam, lparam,
+        win32con.SMTO_ABORTIFHUNG | win32con.SMTO_BLOCK, 2000, ctypes.byref(result),
+    ):
+        raise BridgeError("E_UI_TIMEOUT", "The file dialog did not answer a message", retryable=True)
+    return int(result.value)
+
+
+def _combo_items(combo: int) -> list[str]:
+    count = _send_timeout(combo, CB_GETCOUNT)
+    if count > 64:
+        return []
+    items = []
+    for index in range(count):
+        length = _send_timeout(combo, CB_GETLBTEXTLEN, index)
+        if length > 256:
+            items.append("")
+            continue
+        buffer = ctypes.create_unicode_buffer(length + 2)
+        _send_timeout(combo, CB_GETLBTEXT, index, ctypes.cast(buffer, ctypes.c_void_p).value or 0)
+        items.append(buffer.value)
+    return items
+
+
+def select_save_as_type(dialog_hwnd: int, edit_handle: int, path: Path) -> dict[str, Any]:
+    """Choose the Save As file type that matches the output extension.
+
+    The type list is the one visible combo box, other than the file-name box,
+    whose entries contain the expected label exactly once; anything else fails.
+    """
+    label = _SAVE_AS_TYPE_LABELS.get(path.suffix.lower())
+    if label is None:
+        raise BridgeError(
+            "E_CAPABILITY_UNAVAILABLE",
+            "No Save As file type is profiled for this extension",
+            details={"extension": path.suffix.lower()},
+        )
+    edit_parent = int(win32gui.GetParent(edit_handle) or 0)
+    candidates = [
+        item for item in inspect_child_windows(dialog_hwnd, max_items=500)
+        if item["className"] == "ComboBox" and item["visible"] and int(item["hwnd"]) != edit_parent
+    ]
+    matches: list[tuple[int, int]] = []
+    for item in candidates:
+        entries = _combo_items(int(item["hwnd"]))
+        indexes = [index for index, text in enumerate(entries) if _dialog_label(text) == _dialog_label(label)]
+        if len(indexes) == 1:
+            matches.append((int(item["hwnd"]), indexes[0]))
+    if len(matches) != 1:
+        raise BridgeError(
+            "E_CAPABILITY_UNAVAILABLE",
+            "The Save As file-type list was not recognized",
+            retryable=True,
+            details={"candidateCount": len(candidates), "matchCount": len(matches)},
+        )
+    combo, index = matches[0]
+    current = _send_timeout(combo, CB_GETCURSEL)
+    if current != index:
+        _send_timeout(combo, CB_SETCURSEL, index)
+        control_id = int(win32gui.GetDlgCtrlID(combo)) & 0xFFFF
+        _send_timeout(int(win32gui.GetParent(combo) or dialog_hwnd), win32con.WM_COMMAND,
+                      (CBN_SELCHANGE << 16) | control_id, combo)
+        time.sleep(0.4)
+        if _send_timeout(combo, CB_GETCURSEL) != index:
+            raise BridgeError("E_PARTIAL_COMPLETION", "The file type did not change", state_change="possible")
+    return {"fileType": label, "fileTypeChanged": current != index}
+
+
 def submit_native_file_dialog(
     dialog_hwnd: int,
     path: Path,
@@ -2377,6 +2554,7 @@ def submit_native_file_dialog(
     expected_main_hwnd: int = 0,
     expected_last_input_tick: int | None = None,
     submission_deadline: float | None = None,
+    select_file_type: bool = False,
 ) -> dict[str, Any]:
     def assert_exact_target(*, path_may_be_filled: bool) -> None:
         if expected_main_hwnd and (
@@ -2415,6 +2593,10 @@ def submit_native_file_dialog(
     profile = validate_native_file_dialog(dialog_hwnd, intent)
     edit_handle = int(profile["fileNameEditHwnd"])
     button = int(profile["okButtonHwnd"])
+    type_selection: dict[str, Any] = {}
+    if select_file_type and profile["mode"] == "output":
+        type_selection = select_save_as_type(dialog_hwnd, edit_handle, path)
+        assert_exact_target(path_may_be_filled=False)
     text_buffer = ctypes.create_unicode_buffer(str(path))
     message_result = ctypes.c_size_t()
     sent = user32.SendMessageTimeoutW(
@@ -2455,6 +2637,7 @@ def submit_native_file_dialog(
             recovery=["Inspect or cancel the still-open file dialog"],
         )
     result: dict[str, Any] = {
+        **type_selection,
         "dialogHwnd": dialog_hwnd,
         "dialogMode": profile["mode"],
         "pathSet": True,

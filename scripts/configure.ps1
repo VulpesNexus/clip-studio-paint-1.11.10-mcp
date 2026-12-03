@@ -14,7 +14,11 @@ param(
 
     # Selects one of the validated profiles below; any other build is rejected.
     [ValidateSet('1.11.10.0')]
-    [string]$ExpectedVersion = '1.11.10.0'
+    [string]$ExpectedVersion = '1.11.10.0',
+
+    # 'hidden' runs CSP on a private desktop that is never shown (docs/HIDDEN_DESKTOP.md).
+    [ValidateSet('foreground', 'hidden')]
+    [string]$Backend = 'foreground'
 )
 
 Set-StrictMode -Version Latest
@@ -212,9 +216,16 @@ try {
         if (-not $SeenShortcutPaths.Add($ResolvedShortcut)) {
             throw "Duplicate shortcut profile file: $ResolvedShortcut"
         }
+        # CSP rewrites default.khc with new bytes and the same bindings every time it
+        # closes, so its bindings are pinned; the hash stays as information.
+        $Pin = 'sha256'
+        if ([System.IO.Path]::GetExtension($ResolvedShortcut).Equals('.khc', [System.StringComparison]::OrdinalIgnoreCase)) {
+            $Pin = 'bindings'
+        }
         $ShortcutEntries += [ordered]@{
             path = $ResolvedShortcut
             sha256 = (Get-FileHash -LiteralPath $ResolvedShortcut -Algorithm SHA256).Hash.ToUpperInvariant()
+            pin = $Pin
         }
     }
 
@@ -267,6 +278,7 @@ try {
         expected_dpi = $ExpectedDpi
         expected_locale = $ExpectedLocale
         strict_profile_for_input = $true
+        backend = $Backend
         shortcut_profile_files = @($ShortcutEntries)
         quiet_period_ms = 2000
         quiet_wait_timeout_ms = 8000
@@ -323,6 +335,7 @@ try {
     Write-Host "CSP version:        $FileVersion"
     Write-Host "CSP SHA-256:        $ExecutableHash"
     Write-Host "Shortcut files:     $($ShortcutEntries.Count)"
+    Write-Host "Backend:            $Backend"
     Write-Host "Asset root:         $ResolvedAssetsRoot"
     Write-Host "Acceptance fixture: $AcceptanceFixtureTarget"
 } finally {

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import atexit
 import hashlib
 import json
 import math
@@ -17,6 +18,7 @@ from typing import Any, Callable, Sequence
 from .config import Settings, load_auto_actions, load_commands, load_settings
 from .errors import BridgeError, ok_result
 from .policy import PathIntent, PathPolicy, file_sha256
+from . import shortcuts
 from . import win32_backend as win
 
 
@@ -32,6 +34,34 @@ _PRODUCTION_COMMANDS: dict[str, tuple[tuple[str, ...], str, str, bool]] = {
     "document.close": (("CTRL", "W"), "document", "destructive", True),
 }
 _SEQUENCE_SAFE_COMMANDS = {"edit.undo", "edit.redo", "selection.all", "selection.deselect"}
+# Tools that were not verified on the hidden desktop.  Generic capture-bound input
+# covers CSP's own dialogs there, so the profiled dialog tools are not needed.
+_HIDDEN_DISABLED_OPERATIONS = {
+    "scroll": "the mouse wheel was not verified there",
+    "type_text": "typed text and IME input were not verified there",
+    "window_action": "window state changes were not verified there",
+    "cancel_expanded_new_dialog": "use csp_cancel; CSP's own dialogs take generic input there",
+    "new_dialog_owner_diagnostic": "the profiled New-dialog tools were not verified there",
+    "expanded_new_dialog_overlaps": "the profiled New-dialog tools were not verified there",
+    "new_dialog_preflight": "the profiled New-dialog tools were not verified there",
+    "capture_new_dialog": "csp_capture includes CSP's own dialogs there",
+    "select_new_dialog_work_icon": "the profiled New-dialog tools were not verified there",
+    "new_comic_multiple_pages_preflight": "the profiled New-dialog tools were not verified there",
+    "enable_new_comic_multiple_pages": "the profiled New-dialog tools were not verified there",
+    "new_comic_confirm_preflight": "the profiled New-dialog tools were not verified there",
+    "confirm_blank_comic": "the profiled New-dialog tools were not verified there",
+    "cst_conversion_preflight": "the CST-conversion tools were not verified there",
+    "capture_cst_conversion_warning": "the CST-conversion tools were not verified there",
+    "accept_cst_conversion_warning": "the CST-conversion tools were not verified there",
+    "cst_story_folder_preflight": "the CST-conversion tools were not verified there",
+    "capture_cst_story_folder_dialog": "the CST-conversion tools were not verified there",
+    "confirm_cst_story_folder": "the CST-conversion tools were not verified there",
+    "cancel_cst_conversion_error": "the CST-conversion tools were not verified there",
+    "page_copy_warning_preflight": "the page-copy warning tools were not verified there",
+    "capture_page_copy_warning": "the page-copy warning tools were not verified there",
+    "choose_page_copy_warning": "the page-copy warning tools were not verified there",
+}
+_HIDDEN_DISABLED_PREFLIGHT = {"csp_scroll", "csp_type_text"}
 _MAX_HASH_BYTES = 8 * 1024 * 1024 * 1024
 _HASH_TIMEOUT_SECONDS = 30.0
 
@@ -198,6 +228,59 @@ class CspController:
         self._owned_input_tick: int | None = None
         self._state_counter = 0
         self._cancel_local = threading.local()
+        self.hidden_desktop: Any = None
+        self.hidden_session: Any = None
+        self._hidden_hooks: Any = None
+        if self.settings.hidden:
+            self._start_hidden_backend()
+
+    # ----- hidden-desktop backend -----
+    def _start_hidden_backend(self) -> None:
+        from .hidden_backend import HiddenDesktop, HiddenHooks, HiddenSession
+        from .settings_guard import GuardRoot, SettingsGuard, WindowsRegistry
+
+        hidden = self.settings.hidden_desktop
+        if hidden is None:
+            raise RuntimeError("The hidden backend needs hidden_desktop settings")
+        desktop = HiddenDesktop()
+        desktop.start()
+        roots = [
+            GuardRoot(f"{index}-{spec.path.name}", spec.path, spec.reference_only)
+            for index, spec in enumerate(hidden.settings_roots)
+        ]
+        guard = SettingsGuard(roots, hidden.snapshot_dir, registry=WindowsRegistry())
+        session = HiddenSession(
+            self.settings.csp_executable,
+            desktop,
+            guard,
+            ready_timeout_seconds=hidden.ready_timeout_seconds,
+            close_timeout_seconds=hidden.close_timeout_seconds,
+            guard_poll_ms=hidden.guard_poll_ms,
+        )
+        self.hidden_desktop = desktop
+        self.hidden_session = session
+        self._hidden_hooks = HiddenHooks(desktop, session)
+        win.set_hidden_hooks(self._hidden_hooks)
+        atexit.register(self.shutdown)
+
+    def shutdown(self) -> dict[str, Any] | None:
+        """Close the hidden CSP and restore its settings; used at server exit."""
+        session = self.hidden_session
+        if session is None:
+            return None
+        try:
+            return session.close(force=True, reason="serverExit")
+        finally:
+            if self.hidden_desktop is not None and session.process is None:
+                self.hidden_desktop.close()
+
+    def _hidden_unavailable(self, name: str, reason: str) -> BridgeError:
+        return BridgeError(
+            "E_CAPABILITY_UNAVAILABLE",
+            f"{name} is disabled in hidden-desktop mode: {reason}",
+            details={"backend": "hidden"},
+            recovery=["See docs/HIDDEN_DESKTOP.md for the tools verified in hidden-desktop mode"],
+        )
 
     def invoke_with_cancellation(
         self,
@@ -205,7 +288,32 @@ class CspController:
         cancel_event: threading.Event,
         *args: Any,
     ) -> Any:
-        """Run one tool operation with a thread-local cooperative cancellation token."""
+        """Run one tool operation with a thread-local cooperative cancellation token.
+
+        On the hidden backend every operation runs on the worker thread that joined
+        the hidden desktop, so window enumeration, posted input, and captures all
+        address that desktop and never the one the user works on.
+        """
+        if self.hidden_desktop is not None:
+            name = getattr(operation, "__name__", "")
+            if name in _HIDDEN_DISABLED_OPERATIONS:
+                raise self._hidden_unavailable(f"csp_{name}", _HIDDEN_DISABLED_OPERATIONS[name])
+            if not self.hidden_desktop.on_worker():
+                return self.hidden_desktop.call(self._invoke_hidden, operation, cancel_event, *args)
+        return self._invoke_local(operation, cancel_event, *args)
+
+    def _invoke_hidden(self, operation: Callable[..., Any], cancel_event: threading.Event, *args: Any) -> Any:
+        try:
+            return self._invoke_local(operation, cancel_event, *args)
+        finally:
+            self._hidden_hooks.reset_input()
+
+    def _invoke_local(
+        self,
+        operation: Callable[..., Any],
+        cancel_event: threading.Event,
+        *args: Any,
+    ) -> Any:
         self._cancel_local.event = cancel_event
         try:
             self._check_cancelled()
@@ -281,23 +389,41 @@ class CspController:
         for pinned in self.settings.shortcut_profile_files:
             exists = pinned.path.is_file()
             error = ""
-            try:
-                actual = self._hash_file(pinned.path) if exists else ""
-            except (BridgeError, OSError) as exc:
+            bindings: dict[str, Any] | None = None
+            if pinned.pin == "bindings":
+                # CSP rewrites default.khc on every close with new bytes and the same
+                # bindings, so the bindings are what is pinned; the hash is informative.
                 actual = ""
-                error = exc.code if isinstance(exc, BridgeError) else type(exc).__name__
-            matches = exists and actual.upper() == pinned.sha256
+                try:
+                    if exists:
+                        data = shortcuts.read_khc_bytes(pinned.path)
+                        bindings = shortcuts.verify_bindings(data, self.commands, self.auto_actions)
+                        actual = bindings.pop("sha256")
+                except (BridgeError, OSError) as exc:
+                    error = exc.code if isinstance(exc, BridgeError) else type(exc).__name__
+                    bindings = None
+                matches = bool(exists and bindings is not None and bindings["supported"])
+            else:
+                try:
+                    actual = self._hash_file(pinned.path) if exists else ""
+                except (BridgeError, OSError) as exc:
+                    actual = ""
+                    error = exc.code if isinstance(exc, BridgeError) else type(exc).__name__
+                matches = exists and actual.upper() == pinned.sha256
             supported = supported and matches
-            files.append(
-                {
-                    "path": str(pinned.path),
-                    "exists": exists,
-                    "sha256Matches": matches,
-                    "expectedSha256": pinned.sha256,
-                    "actualSha256": actual.upper(),
-                    "error": error,
-                }
-            )
+            entry = {
+                "path": str(pinned.path),
+                "pin": pinned.pin,
+                "exists": exists,
+                "sha256Matches": bool(exists and actual.upper() == pinned.sha256),
+                "expectedSha256": pinned.sha256,
+                "actualSha256": actual.upper(),
+                "matches": matches,
+                "error": error,
+            }
+            if pinned.pin == "bindings":
+                entry["bindings"] = bindings
+            files.append(entry)
         return {
             "supported": supported,
             "files": files,
@@ -337,6 +463,21 @@ class CspController:
                     details={"expected": self.settings.expected_locale, "actual": actual_locale},
                 )
         return record
+
+    def _generic_input_foreground_ok(self, foreground: int, main_hwnd: int) -> bool:
+        """Whether generic capture-bound input may run with this active window.
+
+        The foreground backend requires the CSP main window itself.  On the hidden
+        desktop the captures compose every CSP window, so a dialog CSP draws itself
+        (the New dialog, its warnings) qualifies too; a standard #32770 dialog still
+        needs csp_native_file_dialog or csp_cancel.
+        """
+        if foreground and foreground == main_hwnd:
+            return True
+        if not self.settings.hidden or not foreground or not win.window_belongs_to_main(foreground, main_hwnd):
+            return False
+        record = win._record_window(foreground)
+        return bool(record and record.visible and record.class_name != "#32770")
 
     def _visible_standard_dialogs(self, record: win.WindowRecord) -> list[win.WindowRecord]:
         return [
@@ -898,8 +1039,10 @@ class CspController:
         return ok_result(
             {
                 "service": "csp-local-mcp",
-                "version": "1.1.0",
+                "version": "1.2.0",
                 "transport": "stdio",
+                "backend": self.settings.backend,
+                "hiddenSession": self.hidden_session.status() if self.hidden_session is not None else None,
                 "profileId": self.settings.profile_id,
                 "binary": identity,
                 "shortcutProfile": self._shortcut_profile_status(),
@@ -974,16 +1117,30 @@ class CspController:
                 )
         file_exchange_ready = all(item["available"] for item in root_status)
         input_root_ready = any(item["id"] == "input" and item["available"] for item in root_status)
+        hidden = self.settings.hidden
         capabilities = {
             "processAndSignature": {"available": bool(identity.get("supported")), "backend": "WinVerifyTrust"},
-            "windowState": {"available": record is not None, "backend": "Win32"},
-            "windowCapture": {"available": capture_ready, "backend": "Pillow ImageGrab", "reason": capture_reason},
+            "windowState": {"available": record is not None, "backend": "Win32 (hidden desktop)" if hidden else "Win32"},
+            "windowCapture": {
+                "available": capture_ready,
+                "backend": "PrintWindow composite (hidden desktop)" if hidden else "Pillow ImageGrab",
+                "reason": capture_reason,
+            },
             "visibleUiInput": {
                 "available": profile_matches and input_capture_ready,
-                "backend": "Win32 SendInput",
+                "backend": "posted messages (hidden desktop)" if hidden else "Win32 SendInput",
                 "reason": None if input_capture_ready else "E_CAPTURE_COORDINATE_MISMATCH",
+                "limits": "single left-button clicks and left drags only" if hidden else None,
             },
-            "unicodeText": {"available": profile_matches and input_capture_ready, "backend": "KEYEVENTF_UNICODE"},
+            "unicodeText": {
+                "available": not hidden and profile_matches and input_capture_ready,
+                "backend": "KEYEVENTF_UNICODE",
+                "reason": "disabled in hidden-desktop mode" if hidden else None,
+            },
+            "mouseWheel": {
+                "available": not hidden and profile_matches and input_capture_ready,
+                "reason": "disabled in hidden-desktop mode" if hidden else None,
+            },
             "registeredCommands": {
                 "available": profile_matches and input_capture_ready and shortcut_profile["supported"],
                 "count": sum(bool(x.get("enabled")) for x in self.commands.values()),
@@ -994,7 +1151,10 @@ class CspController:
                 "count": len(enabled_actions),
                 "shortcutProfile": shortcut_profile,
             },
-            "safeFileOpen": {"available": bool(identity.get("supported")) and input_root_ready, "backend": "fixed executable argv"},
+            "safeFileOpen": {
+                "available": bool(identity.get("supported")) and input_root_ready,
+                "backend": "Open dialog through Ctrl+O (hidden desktop)" if hidden else "fixed executable argv",
+            },
             "nativeFileDialog": {
                 "available": len(valid_dialogs) == 1,
                 "backend": "strict Win32 file-dialog profile",
@@ -1006,7 +1166,11 @@ class CspController:
             "layerObjectApi": {"available": False, "reason": "CELSYS provides no public general editor API"},
             "clipBinaryMutation": {"available": False, "reason": "Undocumented format; intentionally denied"},
             "syntheticPenPressure": {"available": False, "reason": "Mouse SendInput has no trusted pressure channel"},
-            "headlessMode": {"available": False, "reason": "CSP has no public headless CLI"},
+            "headlessMode": {
+                "available": hidden,
+                "backend": "private hidden desktop" if hidden else None,
+                "reason": None if hidden else "CSP has no public headless CLI; set backend to hidden",
+            },
         }
         return ok_result({"profileMatches": profile_matches, "capabilities": capabilities})
 
@@ -1215,6 +1379,8 @@ class CspController:
     def launch(self, wait_ready_ms: int = 15000) -> dict[str, Any]:
         if wait_ready_ms < 1000 or wait_ready_ms > 30000:
             raise BridgeError("E_POLICY_DENIED", "wait_ready_ms must be 1000..30000", stage="validation")
+        if self.hidden_session is not None:
+            return self._launch_hidden()
         self._assert_binary()
         existing = win.enum_csp_windows(self.settings.csp_executable)
         if existing:
@@ -1275,9 +1441,167 @@ class CspController:
         finally:
             lock.release()
 
+    def _launch_hidden(self) -> dict[str, Any]:
+        """Snapshot the settings, then start CSP on the hidden desktop and wait for it."""
+        self._assert_binary()
+        lock = self._locked()
+        try:
+            self._assert_binary()
+            existing = win.enum_csp_windows(self.settings.csp_executable)
+            if existing:
+                return ok_result({"alreadyRunning": True, "backend": "hidden",
+                                  "windows": [item.public() for item in existing]})
+            started = self.hidden_session.start()
+            self._record_control_state_change()
+            if started.get("alreadyRunning"):
+                return ok_result({"alreadyRunning": True, "backend": "hidden", "processId": started["processId"]})
+            deadline = time.monotonic() + self.settings.hidden_desktop.ready_timeout_seconds
+            ready_since = 0.0
+            windows: list[win.WindowRecord] = []
+            while time.monotonic() < deadline:
+                self._check_cancelled(state_change="possible")
+                if not self.hidden_session.pid:
+                    report = self.hidden_session.close(force=True, reason="exitedDuringStartup")
+                    raise BridgeError(
+                        "E_CSP_CRASHED",
+                        "CSP exited on the hidden desktop before its main window appeared",
+                        state_change="possible",
+                        details={"close": report},
+                    )
+                windows = win.enum_csp_windows(self.settings.csp_executable)
+                # Ready once the main window is up and no other CSP window (the
+                # splash screen) has been visible for a second.
+                extra = [item for item in self.hidden_session.visible_windows()
+                         if not windows or item["hwnd"] != windows[0].hwnd]
+                if len(windows) == 1 and not extra:
+                    ready_since = ready_since or time.monotonic()
+                    if time.monotonic() - ready_since >= 1.0:
+                        return ok_result(
+                            {
+                                "alreadyRunning": False,
+                                "backend": "hidden",
+                                "processId": started["processId"],
+                                "desktop": started["desktop"],
+                                "settingsSnapshot": started["snapshot"],
+                                "windows": [item.public() for item in windows],
+                            },
+                            state_change="confirmed",
+                            verification={"method": ["processEnumeration", "hiddenDesktop"], "confidence": 1.0},
+                        )
+                else:
+                    ready_since = 0.0
+                time.sleep(0.25)
+            visible = self.hidden_session.visible_windows()
+            report = self.hidden_session.close(force=True, reason="startupTimeout")
+            raise BridgeError(
+                "E_UI_TIMEOUT",
+                "CSP did not reach a ready main window on the hidden desktop; it was closed",
+                retryable=True,
+                state_change="possible",
+                details={"visibleWindows": visible, "close": report},
+            )
+        finally:
+            lock.release()
+
+    def hidden_session_action(self, action: str, force: bool = False) -> dict[str, Any]:
+        """Status, close, or settings recovery for the hidden-desktop session."""
+        if self.hidden_session is None:
+            raise BridgeError(
+                "E_POLICY_DENIED",
+                "csp_hidden_session works only when the configuration selects the hidden backend",
+                stage="validation",
+            )
+        if action not in {"status", "close", "restore_pending", "discard_pending"}:
+            raise BridgeError("E_POLICY_DENIED", "action must be status, close, restore_pending, or discard_pending",
+                              stage="validation")
+        if action == "status":
+            return ok_result(self.hidden_session.status())
+        lock = self._locked()
+        try:
+            if action == "close":
+                result = self.hidden_session.close(force=bool(force))
+                self._record_control_state_change()
+                return ok_result(result, state_change="confirmed" if result.get("closed") else "none")
+            result = self.hidden_session.restore_pending(discard=action == "discard_pending")
+            return ok_result(result, state_change="confirmed")
+        finally:
+            lock.release()
+
+    def _open_document_hidden(self, path: str, wait_ready_ms: int) -> dict[str, Any]:
+        """Open through CSP's own Open dialog: never a command-line argument.
+
+        CSP's command-line handoff looks for a running instance on the caller's
+        desktop only, so it would start a second, visible CSP.
+        """
+        command = self.commands.get("document.open_dialog")
+        if command is None or not command.get("enabled", False):
+            raise BridgeError("E_COMMAND_NOT_ALLOWLISTED", "document.open_dialog is not registered", stage="validation")
+        keys = win.validate_keys(command.get("keys", []))
+        validated = self.path_policy.validate(path, "input")
+        self._assert_binary()
+        lock = self._locked()
+        try:
+            self._assert_shortcut_profile()
+            validated = self.path_policy.validate(path, "input")
+            record = self._target(0, for_input=True)
+            if self._visible_standard_dialogs(record):
+                raise BridgeError(
+                    "E_DEDICATED_DIALOG_TOOL_REQUIRED",
+                    "A standard dialog is already open; close it before opening a document",
+                    retryable=True,
+                )
+            self._record_control_state_change()
+            win.send_chord(keys, target=record)
+            deadline = time.monotonic() + wait_ready_ms / 1000
+            dialogs: list[win.WindowRecord] = []
+            while time.monotonic() < deadline:
+                self._check_cancelled(state_change="possible")
+                dialogs = self._visible_standard_dialogs(record)
+                if dialogs:
+                    break
+                time.sleep(0.2)
+            if len(dialogs) != 1:
+                raise BridgeError(
+                    "E_UI_TIMEOUT",
+                    "CSP's Open dialog did not appear exactly once",
+                    retryable=True,
+                    state_change="possible",
+                    details={"dialogIds": [str(item.hwnd) for item in dialogs]},
+                )
+            dialog = dialogs[0]
+            time.sleep(0.3)
+            win.validate_native_file_dialog(dialog.hwnd, "input")
+            validated = self.path_policy.validate(str(validated.path), "input")
+            result = win.submit_native_file_dialog(
+                dialog.hwnd,
+                validated.path,
+                intent="input",
+                submit=True,
+                cancel_event=self._current_cancel_event(),
+                expected_main_hwnd=record.hwnd,
+            )
+            self._record_control_state_change()
+            followups = [str(item.hwnd) for item in self._visible_standard_dialogs(record)]
+            return ok_result(
+                {
+                    **result,
+                    "openedPath": str(validated.path),
+                    "rootId": validated.root.id,
+                    "followupDialogIds": followups,
+                    "windows": [item.public() for item in win.enum_csp_windows(self.settings.csp_executable)],
+                },
+                state_change="confirmed" if result.get("submitted") and not followups else "possible",
+                verification={"method": ["pathPolicy", "nativeDialogProfile", "postedShortcut"], "confidence": 0.8},
+                warnings=["CSP provides no API to confirm which tab owns the opened path; verify with csp_capture."],
+            )
+        finally:
+            lock.release()
+
     def open_document(self, path: str, wait_ready_ms: int = 15000) -> dict[str, Any]:
         if wait_ready_ms < 1000 or wait_ready_ms > 30000:
             raise BridgeError("E_POLICY_DENIED", "wait_ready_ms must be 1000..30000", stage="validation")
+        if self.hidden_session is not None:
+            return self._open_document_hidden(path, wait_ready_ms)
         validated = self.path_policy.validate(path, "input")
         self._assert_binary()
         lock = self._locked()
@@ -2639,6 +2963,9 @@ class CspController:
         regions = {"client", "window"}
         buttons = {"left", "right", "middle"}
 
+        if self.settings.hidden and identifier in _HIDDEN_DISABLED_PREFLIGHT:
+            name = identifier.removeprefix("csp_")
+            raise self._hidden_unavailable(identifier, _HIDDEN_DISABLED_OPERATIONS[name])
         if identifier == "csp_move_pointer":
             self._require_parameter_keys(parameters, {"x", "y", "region"})
             region = parameters["region"]
@@ -2994,7 +3321,7 @@ class CspController:
                     retryable=True,
                     state_change="possible",
                 )
-            if win.foreground_window() != refreshed_main.hwnd:
+            if not self._generic_input_foreground_ok(win.foreground_window(), refreshed_main.hwnd):
                 raise BridgeError("E_USER_INTERRUPTED", "CSP is not foreground after preflight", retryable=True)
             dialog_hwnd = 0
             dialog_fingerprint = ""
@@ -3104,7 +3431,7 @@ class CspController:
                     and capture.authorizable
                     and capture.control_generation == entry.control_generation
                     and capture.hwnd == entry.main_hwnd
-                    and capture.foreground_hwnd == entry.main_hwnd
+                    and self._generic_input_foreground_ok(capture.foreground_hwnd, entry.main_hwnd)
                     and capture.window_fingerprint == entry.main_fingerprint
                     and capture.last_input_tick == entry.last_input_tick
                     and execution_input_tick == capture.last_input_tick
@@ -3490,6 +3817,7 @@ class CspController:
                     expected_main_hwnd=record.hwnd,
                     expected_last_input_tick=execution_input_tick,
                     submission_deadline=consumed_confirmation.expires_monotonic,
+                    select_file_type=self.settings.hidden,
                 )
             except BridgeError as exc:
                 if exc.state_change != "none":

@@ -8,10 +8,12 @@
   "expected_dpi": 96,
   "expected_locale": "*",
   "strict_profile_for_input": true,
+  "backend": "foreground",
   "shortcut_profile_files": [
     {
       "path": "%USERPROFILE%\\Documents\\CELSYS\\CLIPStudioPaintVer1_5_0\\Shortcut\\default.khc",
-      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "pin": "bindings"
     },
     {
       "path": "%USERPROFILE%\\Documents\\CELSYS\\CLIPStudioPaintVer1_5_0\\Shortcut\\DefaultToolModifyKey.tomd",

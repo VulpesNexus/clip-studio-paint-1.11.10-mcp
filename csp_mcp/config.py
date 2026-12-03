@@ -165,10 +165,40 @@ class PathRoot:
     write: bool
 
 
+SHORTCUT_PIN_MODES = ("sha256", "bindings")
+BACKENDS = ("foreground", "hidden")
+# Settings folders a hidden-desktop session may snapshot and restore.  A root must
+# end in one of these names, so a configuration cannot point the restore (which
+# deletes files CSP added) at an unrelated folder.
+HIDDEN_SETTINGS_ROOT_NAMES = frozenset({"celsys", "celsys_en", "celsysuserdata"})
+
+
 @dataclass(frozen=True)
 class PinnedFile:
     path: Path
     sha256: str
+    # "sha256" pins the file's bytes; "bindings" pins the shortcuts inside a CSP
+    # .khc database and keeps the hash only as information.
+    pin: str = "sha256"
+
+
+@dataclass(frozen=True)
+class SettingsRootSpec:
+    """One CSP settings folder guarded during a hidden-desktop session."""
+
+    path: Path
+    # Relative POSIX prefixes ("." for the whole root) that are checked by size
+    # and modification time instead of being copied: large asset libraries.
+    reference_only: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class HiddenDesktopSettings:
+    snapshot_dir: Path
+    settings_roots: tuple[SettingsRootSpec, ...]
+    ready_timeout_seconds: int = 60
+    close_timeout_seconds: int = 60
+    guard_poll_ms: int = 1000
 
 
 @dataclass(frozen=True)
@@ -204,6 +234,12 @@ class Settings:
     input_extensions: frozenset[str]
     output_extensions: frozenset[str]
     capture_ignored_overlays: tuple[OverlayIdentity, ...] = ()
+    backend: str = "foreground"
+    hidden_desktop: HiddenDesktopSettings | None = None
+
+    @property
+    def hidden(self) -> bool:
+        return self.backend == "hidden"
 
     def locale_matches(self, actual: str) -> bool:
         """Windows culture does not determine CSP UI language or shortcut bindings.
@@ -274,16 +310,23 @@ def load_settings() -> Settings:
     for item in shortcut_files_raw:
         path_value = item.get("path")
         sha_value = item.get("sha256")
+        pin_value = item.get("pin", "sha256")
+        if set(item) - {"path", "sha256", "pin"}:
+            raise RuntimeError("A shortcut profile file entry has an unknown field")
         if (
             not isinstance(path_value, str)
             or not isinstance(sha_value, str)
             or re.fullmatch(r"[0-9A-Fa-f]{64}", sha_value) is None
         ):
             raise RuntimeError("Every shortcut profile file needs an absolute path and SHA-256")
+        if not isinstance(pin_value, str) or pin_value not in SHORTCUT_PIN_MODES:
+            raise RuntimeError("A shortcut profile file pin must be \"sha256\" or \"bindings\"")
         expanded_path = _expand_env_path(path_value, field="shortcut_profile_files.path")
         if not expanded_path.is_absolute():
             raise RuntimeError("Every shortcut profile file needs an absolute path and SHA-256")
-        shortcut_profile_files.append(PinnedFile(expanded_path, sha_value.upper()))
+        if pin_value == "bindings" and expanded_path.suffix.lower() != ".khc":
+            raise RuntimeError("Only a CSP .khc shortcut database can be pinned by its bindings")
+        shortcut_profile_files.append(PinnedFile(expanded_path, sha_value.upper(), pin_value))
     if len({os.path.normcase(str(item.path)) for item in shortcut_profile_files}) != len(shortcut_profile_files):
         raise RuntimeError("shortcut_profile_files paths must be unique")
 
@@ -384,6 +427,13 @@ def load_settings() -> Settings:
     if len(set(overlays)) != len(overlays):
         raise RuntimeError("capture_ignored_overlays entries must be unique")
 
+    backend = raw.get("backend", "foreground")
+    if not isinstance(backend, str) or backend not in BACKENDS:
+        raise RuntimeError("backend must be \"foreground\" or \"hidden\"")
+    hidden_desktop = _hidden_desktop_settings(raw.get("hidden_desktop"), shortcut_profile_files, roots)
+    if backend == "hidden" and hidden_desktop is None:
+        raise RuntimeError("The hidden backend needs a CSP settings folder to guard")
+
     return Settings(
         schema_version=raw["schema_version"],
         profile_id=profile_id,
@@ -407,6 +457,109 @@ def load_settings() -> Settings:
         input_extensions=frozenset(input_extensions),
         output_extensions=frozenset(output_extensions),
         capture_ignored_overlays=tuple(overlays),
+        backend=backend,
+        hidden_desktop=hidden_desktop,
+    )
+
+
+def _default_settings_roots(shortcut_files: list[PinnedFile]) -> list[SettingsRootSpec]:
+    """CSP's settings folders, found from the pinned shortcut database.
+
+    *default.khc* lives in ``<root>\\CLIPStudioPaintVer1_5_0\\Shortcut``, whose root is
+    *Documents\\CELSYS* or, after *Move user data folder*, *CELSYSUserData\\CELSYS*.
+    The roaming folders and the shared *ProgramData* folder are added beside it.
+    """
+    roots: list[SettingsRootSpec] = []
+    for pinned in shortcut_files:
+        if pinned.path.name.lower() == "default.khc" and len(pinned.path.parents) >= 3:
+            roots.append(
+                SettingsRootSpec(
+                    pinned.path.parents[2],
+                    ("CLIPStudioCommon/Material", "CLIPStudioPaintData"),
+                )
+            )
+            break
+    for variable, name, reference in (
+        ("APPDATA", "CELSYS", ()),
+        ("APPDATA", "CELSYS_EN", ()),
+        ("PROGRAMDATA", "CELSYS", (".",)),
+    ):
+        base = os.environ.get(variable)
+        if base and base.strip():
+            roots.append(SettingsRootSpec(Path(base) / name, reference))
+    return roots
+
+
+def _hidden_desktop_settings(
+    raw: Any,
+    shortcut_files: list[PinnedFile],
+    path_roots: tuple[PathRoot, ...],
+) -> HiddenDesktopSettings | None:
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise RuntimeError("hidden_desktop must be a JSON object")
+    allowed = {"snapshot_dir", "settings_roots", "ready_timeout_seconds", "close_timeout_seconds", "guard_poll_ms"}
+    if set(raw) - allowed:
+        raise RuntimeError("hidden_desktop has an unknown field")
+    snapshot_value = raw.get("snapshot_dir")
+    if snapshot_value is None:
+        snapshot_dir = PROJECT_ROOT / "state" / "hidden-desktop"
+    elif isinstance(snapshot_value, str):
+        snapshot_dir = _expand_env_path(snapshot_value, field="hidden_desktop.snapshot_dir")
+    else:
+        raise RuntimeError("hidden_desktop.snapshot_dir must be a path string")
+    if not snapshot_dir.is_absolute() or snapshot_dir.parent == snapshot_dir:
+        raise RuntimeError("hidden_desktop.snapshot_dir must be absolute and not a volume root")
+
+    roots_raw = raw.get("settings_roots")
+    specs: list[SettingsRootSpec] = []
+    if roots_raw is None:
+        specs = _default_settings_roots(shortcut_files)
+    else:
+        if not isinstance(roots_raw, list) or not roots_raw or any(not isinstance(item, dict) for item in roots_raw):
+            raise RuntimeError("hidden_desktop.settings_roots must be a non-empty array of objects")
+        for index, item in enumerate(roots_raw):
+            if set(item) - {"path", "reference_only"} or not isinstance(item.get("path"), str):
+                raise RuntimeError("Every hidden_desktop settings root needs a path and an optional reference_only list")
+            reference = item.get("reference_only", [])
+            if not isinstance(reference, list) or any(
+                not isinstance(value, str) or not value.strip() or "\\" in value or value.startswith("/") or ".." in value.split("/")
+                for value in reference
+            ):
+                raise RuntimeError("reference_only must list relative POSIX folder prefixes")
+            specs.append(
+                SettingsRootSpec(
+                    _expand_env_path(item["path"], field=f"hidden_desktop.settings_roots[{index}].path"),
+                    tuple(value.strip().strip("/") or "." for value in reference),
+                )
+            )
+    if not specs:
+        return None
+    for spec in specs:
+        if not spec.path.is_absolute() or spec.path.parent == spec.path:
+            raise RuntimeError("Every hidden_desktop settings root must be absolute and not a volume root")
+        if spec.path.name.casefold() not in HIDDEN_SETTINGS_ROOT_NAMES:
+            raise RuntimeError("A hidden_desktop settings root must be a CELSYS, CELSYS_EN, or CELSYSUserData folder")
+    normalized = [os.path.normcase(os.path.abspath(str(spec.path))) for spec in specs]
+    if len(set(normalized)) != len(normalized):
+        raise RuntimeError("hidden_desktop settings roots must be unique")
+    snapshot_norm = os.path.normcase(os.path.abspath(str(snapshot_dir)))
+    others = normalized + [os.path.normcase(os.path.abspath(str(root.path))) for root in path_roots]
+    for other in others:
+        try:
+            common = os.path.normcase(os.path.commonpath([snapshot_norm, other]))
+        except ValueError:
+            continue
+        if common in {snapshot_norm, other}:
+            raise RuntimeError("hidden_desktop.snapshot_dir must not overlap a settings root or a path root")
+
+    return HiddenDesktopSettings(
+        snapshot_dir=snapshot_dir,
+        settings_roots=tuple(specs),
+        ready_timeout_seconds=_int_in_range({"v": raw.get("ready_timeout_seconds", 60)}, "v", 10, 300),
+        close_timeout_seconds=_int_in_range({"v": raw.get("close_timeout_seconds", 60)}, "v", 5, 600),
+        guard_poll_ms=_int_in_range({"v": raw.get("guard_poll_ms", 1000)}, "v", 200, 10000),
     )
 
 

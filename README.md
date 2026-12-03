@@ -27,16 +27,16 @@ Set-Location .\clip-studio-paint-1.11.10-mcp
 & .\scripts\register-codex.ps1
 ```
 
-*configure.ps1* pins your CSP executable and shortcut settings by hash and creates the asset folders under *Documents\CSP-MCP-Assets*; pass your own path if CSP is installed elsewhere. *install.ps1* builds a hash-locked *.venv*. *register-codex.ps1* adds the server to Codex; *unregister-codex.ps1* removes it. Options, tests, and what each script checks: [setup](docs/SETUP.md).
+*configure.ps1* pins your CSP executable by hash and your shortcut bindings, and creates the asset folders under *Documents\CSP-MCP-Assets*; pass your own path if CSP is installed elsewhere. *install.ps1* builds a hash-locked *.venv*. *register-codex.ps1* adds the server to Codex; *unregister-codex.ps1* removes it. Options, tests, and what each script checks: [setup](docs/SETUP.md).
 
 ## Use
 
 Restart Codex, open CSP, and ask the agent to call `csp_health` and then `csp_capabilities`. From there it can capture the window and act in it.
 
 - Every click, drag, keystroke, command, or file-dialog action goes through `csp_preflight`, which the host asks you to approve. The token it issues works once, for 45 seconds, for exactly the approved parameters.
-- Don't use the mouse or keyboard while the agent works in CSP: any input cancels its pending action, by design.
+- Don't use the mouse or keyboard while the agent works in CSP: any input cancels its pending action, by design. Or set the backend to `hidden`: the server then runs its own CSP on a private desktop that never appears, so you keep working, and puts CSP's settings back when it closes ([hidden-desktop mode](docs/HIDDEN_DESKTOP.md)).
+- CSP rewrites its shortcut file whenever it closes; the server checks the bindings in it, so that does not stop input. Rebinding one of the registered shortcuts does.
 - Files are opened and saved only inside *Input* (read-only), *Working*, and *Exports*; the optional CST-conversion tools also write verified copies under their own configured roots (see [setup](docs/SETUP.md)).
-- If CSP rewrites its shortcut settings, input is refused until you rerun *configure.ps1*.
 - Discord's overlay, or any other full-screen click-through overlay, blocks captures until you allow it in your local configuration.
 
 The full flow, the registered commands, and the overlay setting: [usage](docs/USAGE.md).
@@ -53,7 +53,8 @@ The full flow, the registered commands, and the overlay setting: [usage](docs/US
 
 - [Setup](docs/SETUP.md): configuration, installation, tests, and registration in detail.
 - [Usage](docs/USAGE.md): the approval flow, registered commands, files, and overlays.
-- [Tool catalog](docs/TOOL_CATALOG.md): all 53 tools.
+- [Hidden-desktop mode](docs/HIDDEN_DESKTOP.md): running CSP where it never takes your focus.
+- [Tool catalog](docs/TOOL_CATALOG.md): all 54 tools.
 - [Auto Actions setup](docs/AUTO_ACTIONS.md)
 - [Security model](docs/SECURITY.md)
 - [Compatibility with other CSP versions](docs/COMPATIBILITY.md)

@@ -11,15 +11,15 @@ The README has the four commands; this page explains what each one does and the 
 *configure.ps1* writes *config/config.local.json*, which Git ignores; machine-specific CSP, shortcut, and asset-root paths must never be committed. It:
 
 - checks that the executable is file version 1.11.10.0, signed by CELSYS with a valid Authenticode signature, and published by CELSYS, and records its SHA-256;
-- finds CSP's shortcut settings, *CLIPStudioPaintVer1_5_0\Shortcut\default.khc* and *DefaultToolModifyKey.tomd*, and records their SHA-256. CSP keeps them in *Documents\CELSYS* until they are moved, and in *%APPDATA%\CELSYSUserData\CELSYS* for installations that started on 1.10.13 or later or used *Move user data folder*. The script refuses if it finds both or neither; pass `-ShortcutProfileFiles` with the two paths in that case;
+- finds CSP's shortcut settings, *CLIPStudioPaintVer1_5_0\Shortcut\default.khc* and *DefaultToolModifyKey.tomd*, and records their SHA-256. *default.khc* is pinned by its bindings (`"pin": "bindings"`), with the hash kept as information, because CSP rewrites the file every time it closes; *DefaultToolModifyKey.tomd* stays pinned by hash. CSP keeps them in *Documents\CELSYS* until they are moved, and in *%APPDATA%\CELSYSUserData\CELSYS* for installations that started on 1.10.13 or later or used *Move user data folder*. The script refuses if it finds both or neither; pass `-ShortcutProfileFiles` with the two paths in that case;
 - creates three asset roots under *Documents\CSP-MCP-Assets*: a read-only *Input*, and read/write *Working* and *Exports*. `-AssetsRoot` puts them elsewhere; it must not be a volume root, and it and the repository must not contain one another;
 - copies the inert *mcp-dialog-smoke.svg* acceptance fixture into *Input*, unless a file of that name is already there.
 
-`-ExpectedLocale fr-FR`, for example, pins a Windows culture; the default `*` accepts any.
+`-ExpectedLocale fr-FR`, for example, pins a Windows culture; the default `*` accepts any. `-Backend hidden` runs CSP on a private desktop that is never shown ([hidden-desktop mode](HIDDEN_DESKTOP.md)); the default is `foreground`.
 
 Treat the recorded hashes as an attestation of a machine you have already inspected, not as proof that an arbitrary executable or shortcut file is trustworthy.
 
-Rerun *configure.ps1* whenever CSP rewrites its shortcut settings, which it can do on its own; the pinned hash then stops matching and input is refused. Check first that the registered bindings in [Registered commands](USAGE.md#registered-commands) still hold. The script rewrites the whole local file, so add back any `capture_ignored_overlays` afterward.
+CSP rewrites *default.khc* on every close; that no longer stops input, since its bindings rather than its bytes are pinned. A configuration written before this change has no `pin` field and keeps the old hash pin: rerun *configure.ps1* once to switch it, or add `"pin": "bindings"` to the *default.khc* entry by hand. Rerun it as well if *DefaultToolModifyKey.tomd* changes. The script rewrites the whole local file, so add back any `capture_ignored_overlays`, optional path roots, and `hidden_desktop` settings afterward.
 
 The CST-conversion tools need two optional path roots that *configure.ps1* does not write; add them to *config/config.local.json* by hand, and again after each *configure.ps1* run:
 
@@ -53,6 +53,14 @@ $Python = Join-Path $PWD '.venv\Scripts\python.exe'
 ```
 
 Compilation and unit tests run in GitHub Actions on Windows with Python 3.13 and 3.14. The stdio smoke test also needs a valid local configuration and a running CSP 1.11.10, so hosted CI skips it.
+
+With the hidden backend, the live acceptance test starts CSP on the private desktop, creates a document, selects all and undoes it, saves a *.clip* and a PNG into *Exports*, closes CSP, and requires the settings restore to report zero differences. It needs every CLIP STUDIO process closed, refuses otherwise, and takes about two minutes; point `CSP_MCP_CONFIG` at a configuration with `"backend": "hidden"` and give it a folder for its captures:
+
+```powershell
+& $Python -X utf8 .\tests\acceptance_hidden.py --evidence $env:TEMP\csp-hidden-acceptance
+```
+
+`--dry-run` only creates the desktop and takes and discards a settings snapshot.
 
 The optional interactive acceptance test restores and focuses CSP, opens its *Open* dialog, fills in the fixture path without submitting it, cancels that exact dialog, and compares captures:
 

@@ -1,0 +1,6 @@
+# Reviewed synthetic paths in unit tests: invented fixtures, not paths from any machine.
+file:tests/security_acl_roots.ps1 :: C:\CspAclTest'
+file:tests/test_policy.py :: C:\CSP-MCP-Assets\Exports\a.png
+file:tests/test_win32_backend.py :: D:\CSP.exe
+file:tests/test_win32_backend.py :: D:\Other.exe
+file:tests/test_win32_backend.py :: C:\Discord\Discord.exe

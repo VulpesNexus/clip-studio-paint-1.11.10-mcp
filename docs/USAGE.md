@@ -43,7 +43,7 @@ The tracked registry, *config/commands.json*, holds nine commands bound to CSP's
 | `document.save_as_dialog` | *Ctrl+Shift+S* | Opens *Save As*, without filling in or confirming a path |
 | `document.close` | *Ctrl+W* | Closes the document; needs `csp_preflight`, as it can raise an unsaved-changes prompt |
 
-Rebinding a shortcut in CSP changes its settings file, so input stops until you rerun *configure.ps1*; after that the commands still send the default keys. Keep these nine at their defaults.
+The server reads CSP's shortcut database, *default.khc*, before every command and checks that each of these keys reaches exactly its command and nothing else; Auto Action keys must reach no menu command. CSP rewrites that file every time it closes, which no longer matters, since the bindings are pinned rather than the bytes. Rebinding one of these shortcuts in CSP stops input until it is set back; the commands always send the default keys. Keep these nine at their defaults.
 
 ## Files
 

@@ -19,6 +19,7 @@ Local stdio means this server opens no network listener; it does **not** mean al
 - *Ctrl+S* is not registered, because no public interface reveals the current document's path. Saving and exporting go through the native file-dialog flow after path validation.
 - Auto Actions registered with a file read or write side effect, or without `attested_no_file_io`, are refused. The server does not parse *.laf* files and cannot prove an administrator's attestation true.
 - Auto Action shortcuts are limited to *Ctrl+Alt+[Shift]+F1..F12*. Production command IDs, key combinations, risks, and side effects must match the pinned profile exactly.
+- Before every registered command or Auto Action, CSP's shortcut database is read (into memory, never opened in place) and each registered key combination must reach exactly its expected CSP command, with no second command on the same keys; Auto Action keys must reach no menu command. A *.khc* file can still be pinned by hash with `"pin": "sha256"`, which configurations written before 2026-12-04 do by default.
 
 ## What is refused
 
@@ -29,6 +30,17 @@ Local stdio means this server opens no network listener; it does **not** mean al
 - Arbitrary shortcuts passed in over MCP. Only versioned commands or administrator-registered Auto Actions can be called.
 - Releasing modifier keys and mouse buttons system-wide is used only for the server's internal cleanup after an error; it is not exposed as an MCP tool.
 - UNC paths, device paths, alternate data streams, wildcards, reserved device names, junctions, symbolic links, and implicit overwrites.
+
+## Hidden-desktop backend
+
+The hidden backend ([details](HIDDEN_DESKTOP.md)) keeps the allowlists, the path roots, the preflight tokens, the capture binding, and the confirmation rules above. What changes:
+
+- CSP runs on a private desktop, started only by the server and never with a document argument. The server refuses to start it while any CLIP STUDIO process exists, and closes it if one appears during the session.
+- Input is posted to CSP's own windows and never synthesized with *SendInput*, so it cannot reach another program; the server never changes the focus or moves the cursor. Every primitive that would read or act on the visible desktop refuses to run outside the worker thread that joined the private desktop.
+- The human-input checks are skipped there, because physical input cannot reach that desktop; the occlusion checks are skipped because captures compose CSP's own windows with *PrintWindow*, so no other window can appear in them.
+- Generic capture-bound input may address the dialogs CSP draws itself (the *New* dialog, warnings), since only that CSP lives on the desktop and the capture shows them. Standard *#32770* dialogs still need the file-dialog tool or `csp_cancel`.
+- Scrolling, text input, right and middle buttons, double-clicks, window-state changes, and the profiled dialog tools are refused.
+- The server writes to CSP's settings folders and to the *ComDlg32* and *CELSYS* keys under *HKCU* to restore them after a session. Settings roots are limited to *CELSYS*, *CELSYS_EN*, and *CELSYSUserData* folders, the registry keys are fixed in code, and the restore does not run while a CSP the server did not start is running. The snapshot holds a copy of CSP's sign-in database until a clean restore deletes it; keep *snapshot_dir* in a folder only you can read.
 
 ## Remaining risks
 

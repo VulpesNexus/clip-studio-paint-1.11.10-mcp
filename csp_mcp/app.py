@@ -26,6 +26,9 @@ Screenshot changes do not establish layer semantics. Stop on user input, version
 mismatch, or ambiguous windows. Windows culture is unrestricted by default; explicit
 locale pins remain supported. Native file-dialog labels are verified independently
 in French, English, or Simplified Chinese; unknown dialogs are rejected.
+With the hidden backend, CSP runs on a private desktop: csp_launch starts it there,
+csp_hidden_session closes it and restores its settings, captures show CSP's own
+dialogs, and scroll and text input are unavailable.
 Path-taking tools operate only in allowlisted asset roots. Do not parse or modify
 .clip binaries, use private Companion protocols or DLL injection, or operate account,
 store, cloud-sync or publishing workflows."""
@@ -141,6 +144,14 @@ async def csp_list_auto_actions() -> ToolEnvelope:
 @mcp.tool(name="csp_launch", title="Launch CSP", description="Launches only the pinned CSP executable whose signature and hash match. If CSP is already running, returns its window.", annotations=NEW, structured_output=True)
 async def csp_launch(wait_ready_ms: int = 15000) -> ToolEnvelope:
     return await _call(controller.launch, wait_ready_ms)
+
+
+@mcp.tool(name="csp_hidden_session", title="Manage the hidden-desktop CSP session", description="Hidden backend only. status reports the session; close sends WM_CLOSE to the hidden CSP (force ends it after the timeout) and restores its settings snapshot; restore_pending and discard_pending recover a snapshot an interrupted session left behind.", annotations=EDIT, structured_output=True)
+async def csp_hidden_session(
+    action: Literal["status", "close", "restore_pending", "discard_pending"] = "status",
+    force: bool = False,
+) -> ToolEnvelope:
+    return await _call(controller.hidden_session_action, action, force)
 
 
 @mcp.tool(name="csp_focus", title="Restore and focus CSP", description="Waits until the user's keyboard and mouse are idle, then restores and focuses the unique CSP main window and verifies the foreground handle.", annotations=UI, structured_output=True)
