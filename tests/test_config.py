@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import io
 import json
 import os
 import re
@@ -276,6 +277,38 @@ class ConfigurationTests(unittest.TestCase):
                 ):
                     with self.assertRaises(RuntimeError):
                         load_settings()
+
+    def test_a_missing_optional_cst_root_disables_only_the_cst_roots(self) -> None:
+        # The ASCII copy lives in %TEMP%; once Windows empties it, the server must
+        # still start (it used to stop at import), with only the CST roots dropped.
+        baseline = config_module._read_json(config_module.CONFIG_DIR / "config.json")
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary).resolve()
+            project = parent / "MCP"
+            project.mkdir()
+            workspace_copy = parent / ".workspace" / "csps-cst-working-2026-10-14"
+            workspace_copy.mkdir(parents=True)
+            ascii_copy = parent / "csps-cst-ascii-20261014"  # never created
+            workspace_entry = {"id": "cst_copy", "path": str(workspace_copy), "read": True, "write": True}
+            ascii_entry = {"id": "cst_ascii_copy", "path": str(ascii_copy), "read": True, "write": True}
+            missing_workspace = {**workspace_entry, "path": str(parent / ".workspace" / "csps-cst-working-gone")}
+            for extra, expected in (
+                ([workspace_entry, ascii_entry], {"cst_copy"}),
+                ([missing_workspace, ascii_entry], set()),
+                ([missing_workspace], set()),
+            ):
+                candidate = copy.deepcopy(baseline)
+                candidate["path_roots"].extend(extra)
+                with (
+                    self.subTest(extra=[item["path"] for item in extra]),
+                    patch.object(config_module, "PROJECT_ROOT", project),
+                    patch.object(config_module.tempfile, "gettempdir", return_value=str(parent)),
+                    patch("csp_mcp.config._read_json", return_value=candidate),
+                    patch("sys.stderr", new_callable=io.StringIO) as stderr,
+                ):
+                    ids = {item.id for item in load_settings().path_roots}
+                    self.assertEqual(ids - {"input", "working", "exports"}, expected)
+                    self.assertIn("CST tools disabled", stderr.getvalue())
 
     def test_powershell_audit_mirrors_the_path_root_policy(self) -> None:
         # config.py is authoritative; scripts/security-acl.ps1 must carry the same tables.

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -344,6 +345,23 @@ def load_settings() -> Settings:
         )
         for index, item in enumerate(roots_raw)
     )
+    # The optional CST roots are scratch copies (one lives in %TEMP%, which Windows
+    # and cleanup tools empty). A missing one must disable only the CST tools, not
+    # stop the whole server at import: drop it, and drop cst_ascii_copy with cst_copy,
+    # since ALLOWED_PATH_ROOT_SETS has no set with the ASCII root alone.
+    missing_optional = {
+        item.id
+        for item in roots
+        if item.id in ("cst_copy", "cst_ascii_copy") and not item.path.is_dir()
+    }
+    if "cst_copy" in missing_optional:
+        missing_optional.add("cst_ascii_copy")
+    if missing_optional:
+        print(
+            f"csp-mcp: optional path roots missing, CST tools disabled: {sorted(missing_optional)}",
+            file=sys.stderr,
+        )
+        roots = tuple(item for item in roots if item.id not in missing_optional)
     root_ids = [item.id for item in roots]
     if len(root_ids) != len(set(root_ids)) or set(root_ids) not in ALLOWED_PATH_ROOT_SETS:
         raise RuntimeError("path_roots require the three standard roots; only exact cst_copy and cst_ascii_copy may be added")
