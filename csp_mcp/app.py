@@ -27,8 +27,11 @@ mismatch, or ambiguous windows. Windows culture is unrestricted by default; expl
 locale pins remain supported. Native file-dialog labels are verified independently
 in French, English, or Simplified Chinese; unknown dialogs are rejected.
 With the hidden backend, CSP runs on a private desktop: csp_launch starts it there,
-csp_hidden_session closes it and restores its settings, captures show CSP's own
-dialogs, and scroll and text input are unavailable.
+csp_hidden_session closes it (answering CSP's save-changes prompt with Do Not Save,
+so save with Save As first) and restores its settings, captures show CSP's own
+dialogs, scrolling is unavailable, and csp_type_text posts printable characters, with
+no IME, to a Text-tool edit or CSP field that holds the focus. Figure and stream-line
+tools that need a press-drag do not work there.
 Path-taking tools operate only in allowlisted asset roots. Do not parse or modify
 .clip binaries, use private Companion protocols or DLL injection, or operate account,
 store, cloud-sync or publishing workflows."""
@@ -146,7 +149,7 @@ async def csp_launch(wait_ready_ms: int = 15000) -> ToolEnvelope:
     return await _call(controller.launch, wait_ready_ms)
 
 
-@mcp.tool(name="csp_hidden_session", title="Manage the hidden-desktop CSP session", description="Hidden backend only. status reports the session; close sends WM_CLOSE to the hidden CSP (force ends it after the timeout) and restores its settings snapshot; restore_pending and discard_pending recover a snapshot an interrupted session left behind.", annotations=EDIT, structured_output=True)
+@mcp.tool(name="csp_hidden_session", title="Manage the hidden-desktop CSP session", description="Hidden backend only. status reports the session; close sends WM_CLOSE to the hidden CSP, answers its save-changes prompt with Do Not Save (unsaved changes are discarded; save with Save As first), ends it with force if it still does not exit, and restores its settings snapshot; restore_pending and discard_pending recover a snapshot an interrupted session left behind.", annotations=EDIT, structured_output=True)
 async def csp_hidden_session(
     action: Literal["status", "close", "restore_pending", "discard_pending"] = "status",
     force: bool = False,
@@ -357,7 +360,7 @@ async def csp_scroll(
     return await _call(controller.scroll, x, y, region, delta, capture_id, confirm_token, hwnd)
 
 
-@mcp.tool(name="csp_type_text", title="Type Unicode text into CSP", description="Consumes a single-use token bound to the exact text and types it as Unicode, without the clipboard, into the CSP field that holds focus in the capture taken after approval.", annotations=EDIT_OPEN, structured_output=True)
+@mcp.tool(name="csp_type_text", title="Type Unicode text into CSP", description="Consumes a single-use token bound to the exact text and types it as Unicode, without the clipboard, into the CSP field that holds focus in the capture taken after approval. With the hidden backend it posts one WM_CHAR per character (printable Basic Multilingual Plane characters only, no IME) to CSP's focus window: a Text-tool edit or CSP's own field, never a file dialog.", annotations=EDIT_OPEN, structured_output=True)
 async def csp_type_text(text: str, capture_id: str, confirm_token: str, hwnd: int = 0) -> ToolEnvelope:
     return await _call(controller.type_text, text, capture_id, confirm_token, hwnd)
 

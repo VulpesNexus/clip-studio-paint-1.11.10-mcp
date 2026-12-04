@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import ctypes
+import json
 import threading
+import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -11,6 +13,7 @@ from unittest.mock import MagicMock, patch
 from PIL import Image
 
 import _tracked_config  # noqa: F401  (before csp_mcp: pins the tracked config)
+from csp_mcp import controller as controller_module
 from csp_mcp import hidden_backend as hb
 from csp_mcp import win32_backend as win
 from csp_mcp.controller import CspController
@@ -94,6 +97,9 @@ class FakeDesktop:
     def windows(self) -> list[int]:
         return []
 
+    def try_call(self, function, _timeout, *args):
+        return True, function(*args)
+
 
 class HiddenSessionTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -117,6 +123,8 @@ class HiddenSessionTests(unittest.TestCase):
                                    processes=lambda: list(self.processes), process_factory=factory)
         session.main_window = lambda: 77  # type: ignore[method-assign]
         session.tree_wait_seconds = 0
+        # The fake CSP either exits at WM_CLOSE or never does: no need to wait for it.
+        session.close_timeout_seconds = 0
         return session
 
     def test_start_refuses_while_any_csp_process_exists(self) -> None:
@@ -311,7 +319,8 @@ class PostedInputTests(unittest.TestCase):
 
     def test_unverified_input_is_refused(self) -> None:
         cases = [
-            lambda: win.send_unicode_text("abc"),
+            lambda: win.send_unicode_text("line\nbreak"),
+            lambda: win.send_unicode_text("\U0001F600"),
             lambda: win.scroll_pointer(10, 10, delta=1),
             lambda: win.click_pointer(10, 10, button="right"),
             lambda: win.click_pointer(10, 10, count=2),
@@ -344,6 +353,60 @@ class PostedInputTests(unittest.TestCase):
         ):
             self.assertIs(win.focus_window(123), record)
 
+    def focus_on(self, classes: dict[int, str], pids: dict[int, int] | None = None, root: int = 100):
+        hb.user32.GetAncestor.return_value = root
+        return (
+            patch.object(hb, "_class", side_effect=lambda hwnd: classes.get(hwnd, "")),
+            patch.object(hb, "_pid_of", side_effect=lambda hwnd: (pids or {}).get(hwnd, 4242)),
+        )
+
+    def test_text_is_posted_as_wm_char_to_the_focus_window(self) -> None:
+        main_class = "742DEA58-ED6B-4402-BC11-20DFC6D08040"
+        class_patch, pid_patch = self.focus_on({100: main_class, 200: main_class})
+        with class_patch, pid_patch:
+            win.send_unicode_text("Ab \u30c6")
+        self.assertEqual(self.posted, [(200, hb.WM_CHAR, ord("A"), 1), (200, hb.WM_CHAR, ord("b"), 1),
+                                       (200, hb.WM_CHAR, 0x20, 1), (200, hb.WM_CHAR, 0x30C6, 1)])
+        self.assertEqual(self.hooks._attached_thread, 0)
+
+    def test_text_goes_only_to_csp_windows_and_never_to_a_file_dialog(self) -> None:
+        main_class = "742DEA58-ED6B-4402-BC11-20DFC6D08040"
+        cases = {
+            "file dialog": ({100: "#32770", 200: "Edit"}, None),
+            "foreign process": ({100: main_class, 200: main_class}, {200: 999}),
+            "input indicator": ({100: "UAC Input Indicator", 200: "UAC Input Indicator"}, None),
+        }
+        for name, (classes, pids) in cases.items():
+            class_patch, pid_patch = self.focus_on(classes, pids)
+            with self.subTest(name=name), class_patch, pid_patch, self.assertRaises(BridgeError) as raised:
+                win.send_unicode_text("abc")
+            self.assertEqual(raised.exception.code, "E_POLICY_DENIED")
+        hb.user32.GetFocus.return_value = 0
+        with self.assertRaises(BridgeError):
+            win.send_unicode_text("abc")
+        self.assertEqual(self.posted, [])
+
+    def test_text_stops_when_the_focus_moves(self) -> None:
+        main_class = "742DEA58-ED6B-4402-BC11-20DFC6D08040"
+        # The first reading picks the target, then one reading before each character.
+        hb.user32.GetFocus.side_effect = [200, 200, 300, 300]
+        class_patch, pid_patch = self.focus_on({100: main_class, 200: main_class, 300: main_class})
+        with class_patch, pid_patch, self.assertRaises(BridgeError) as raised:
+            win.send_unicode_text("abc")
+        self.assertEqual(raised.exception.code, "E_PARTIAL_COMPLETION")
+        self.assertEqual(json.loads(str(raised.exception))["error"]["details"]["completedCharacters"], 1)
+        self.assertEqual([wparam for _h, _m, wparam, _l in self.posted], [ord("a")])
+
+    def test_text_stops_on_cancel(self) -> None:
+        main_class = "742DEA58-ED6B-4402-BC11-20DFC6D08040"
+        cancel = threading.Event()
+        cancel.set()
+        class_patch, pid_patch = self.focus_on({100: main_class, 200: main_class})
+        with class_patch, pid_patch, self.assertRaises(BridgeError) as raised:
+            win.send_unicode_text("abc", cancel_event=cancel)
+        self.assertEqual(raised.exception.code, "E_CANCELLED")
+        self.assertEqual(self.posted, [])
+
     def test_reset_releases_a_held_button_and_modifiers(self) -> None:
         self.hooks.send_inputs([win._key(0x11, False)])
         self.hooks.send_inputs([win._absolute_mouse_input(50, 50, win.MOUSEEVENTF_LEFTDOWN)])
@@ -353,6 +416,317 @@ class PostedInputTests(unittest.TestCase):
         self.assertEqual(self.states[-1][0x11], 0)
         self.assertFalse(self.hooks._holding())
         self.assertEqual(self.hooks._attached_thread, 0)
+
+
+MAIN_CLASS = "742DEA58-ED6B-4402-BC11-20DFC6D08040"
+
+
+def prompt_image(width: int = 325, height: int = 109, buttons: int = 3) -> Image.Image:
+    """The layout of CSP 1.11.10's save-changes prompt as captured on 2026-12-04."""
+    from PIL import ImageDraw
+
+    image = Image.new("RGB", (width, height), (78, 78, 78))
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((0, 0, width - 1, 25), fill=(56, 56, 56))                # title bar
+    draw.rectangle((0, height - 3, width - 1, height - 1), fill=(56, 56, 56))
+    draw.rectangle((0, 0, 2, height - 1), fill=(56, 56, 56))
+    draw.rectangle((width - 3, 0, width - 1, height - 1), fill=(56, 56, 56))
+    draw.ellipse((18, 40, 36, 58), fill=(178, 178, 178))                     # the question icon
+    draw.rectangle((52, 44, 260, 52), fill=(200, 200, 200))                  # the message
+    right = width - 16
+    for index in range(buttons):
+        box_right = right - (buttons - 1 - index) * 90
+        fill = (104, 121, 160) if index == 0 and buttons == 3 else (103, 103, 103)
+        draw.rectangle((box_right - 77, 76, box_right, 94), fill=fill)
+        draw.rectangle((box_right - 60, 82, box_right - 20, 88), fill=(230, 230, 230))  # a label
+    return image
+
+
+def bgra(image: Image.Image) -> tuple[bytes, int, int]:
+    return image.convert("RGBA").tobytes("raw", "BGRA"), image.width, image.height
+
+
+class SavePromptRecognitionTests(unittest.TestCase):
+    def test_the_three_buttons_are_found_from_the_layout(self) -> None:
+        boxes = hb.save_prompt_buttons(prompt_image())
+        self.assertEqual(boxes, [(52, 76, 129, 94), (142, 76, 219, 94), (232, 76, 309, 94)])
+
+    def test_a_longer_document_name_moves_the_buttons_with_the_right_edge(self) -> None:
+        boxes = hb.save_prompt_buttons(prompt_image(width=480))
+        self.assertEqual(boxes[1], (297, 76, 374, 94))
+        self.assertEqual(boxes[2][2], 480 - 16)
+
+    def test_other_layouts_are_not_a_save_prompt(self) -> None:
+        for buttons in (1, 2):
+            with self.subTest(buttons=buttons):
+                self.assertIsNone(hb.save_prompt_buttons(prompt_image(buttons=buttons)))
+        self.assertIsNone(hb.save_prompt_buttons(Image.new("RGB", (325, 109), (78, 78, 78))))
+        uneven = prompt_image()
+        ImageDraw = __import__("PIL.ImageDraw", fromlist=["Draw"])
+        ImageDraw.Draw(uneven).rectangle((232, 76, 290, 94), fill=(78, 78, 78))  # a narrower third button
+        self.assertIsNone(hb.save_prompt_buttons(uneven))
+
+    def test_the_window_must_be_csps_dialog_with_the_product_title(self) -> None:
+        dialog = MAIN_CLASS + hb.CSP_DIALOG_CLASS_SUFFIX
+        self.assertEqual(hb.CSP_DIALOG_CLASS_SUFFIX, win.NEW_DIALOG_CLASS_SUFFIX)
+        for title in ("CLIP STUDIO PAINT EX", "CLIP STUDIO PAINT PRO", "CLIP STUDIO PAINT DEBUT", "CLIP STUDIO PAINT"):
+            with self.subTest(title=title):
+                self.assertTrue(hb.is_save_prompt_window(dialog, title, MAIN_CLASS, (325, 109)))
+        refused = [
+            (dialog, "New", MAIN_CLASS, (325, 109)),
+            (dialog, "Illustration - CLIP STUDIO PAINT EX", MAIN_CLASS, (325, 109)),
+            ("#32770", "CLIP STUDIO PAINT EX", MAIN_CLASS, (325, 109)),
+            (MAIN_CLASS + "-1234", "CLIP STUDIO PAINT EX", MAIN_CLASS, (325, 109)),
+            (dialog, "CLIP STUDIO PAINT EX", MAIN_CLASS, (500, 575)),  # New-dialog sized
+            (dialog, "CLIP STUDIO PAINT EX", "", (325, 109)),
+        ]
+        for case in refused:
+            with self.subTest(case=case):
+                self.assertFalse(hb.is_save_prompt_window(*case))
+
+    def test_typed_text_check(self) -> None:
+        hb.check_typed_text("Ab \u30c6\u30b9\u30c8 \u00e9 ~")
+        for text in ("a\rb", "\t", "\x7f", "\x85", "\U0001F600", "\ud800"):
+            with self.subTest(text=repr(text)), self.assertRaises(BridgeError) as raised:
+                hb.check_typed_text(text)
+            self.assertEqual(raised.exception.code, "E_CAPABILITY_UNAVAILABLE")
+
+
+class PromptDesktop(FakeDesktop):
+    """A hidden desktop whose prompt appears after WM_CLOSE; its worker may be busy."""
+
+    def __init__(self, session_test: "SavePromptCloseTests") -> None:
+        super().__init__()
+        self.test = session_test
+        self.busy = False
+
+    def windows(self) -> list[int]:
+        return self.test.windows()
+
+    def try_call(self, function, timeout, *args):
+        if self.busy:
+            return False, None
+        return True, function(*args)
+
+
+class SavePromptCloseTests(unittest.TestCase):
+    PROMPT = 500
+
+    def setUp(self) -> None:
+        self.closes: list[int] = []
+        self.clicks: list[tuple[int, int, int]] = []
+        self.prompt_shown_before = False
+        self.prompt = prompt_image()
+        self.classes = {77: MAIN_CLASS, self.PROMPT: MAIN_CLASS + hb.CSP_DIALOG_CLASS_SUFFIX}
+        self.titles = {77: "Illustration* - CLIP STUDIO PAINT EX", self.PROMPT: "CLIP STUDIO PAINT EX"}
+        patches = [
+            patch.object(hb.user32, "PostMessageW",
+                         side_effect=lambda hwnd, message, wparam, lparam: self.closes.append(hwnd) or 1),
+            patch.object(hb.user32, "IsWindowVisible", return_value=1),
+            patch.object(hb.user32, "InternalGetWindowText", side_effect=self.window_text),
+            patch.object(hb, "_class", side_effect=lambda hwnd: self.classes.get(hwnd, "")),
+            patch.object(hb, "_pid_of", return_value=4242),
+            patch.object(hb, "_paintable", return_value=True),
+            patch.object(hb, "_rect", side_effect=lambda hwnd: (1117, 427, 1117 + self.prompt.width,
+                                                                 427 + self.prompt.height)),
+            patch.object(hb, "print_window", side_effect=lambda hwnd: bgra(self.prompt)),
+        ]
+        for item in patches:
+            item.start()
+            self.addCleanup(item.stop)
+
+    def window_text(self, hwnd, buffer, size) -> int:
+        buffer.value = self.titles.get(hwnd, "")
+        return len(buffer.value)
+
+    def windows(self) -> list[int]:
+        shown = self.closes or self.prompt_shown_before
+        return [77] + ([self.PROMPT] if shown and self.process.alive and self.prompts_left else [])
+
+    def make(self, prompts: int = 1):
+        self.guard = FakeGuard()
+        self.prompts_left = prompts
+        self.desktop = PromptDesktop(self)
+        test = self
+
+        class PromptProcess(FakeProcess):
+            def wait(self, _seconds: float) -> bool:
+                return not self.alive
+
+        def factory(executable, desktop):
+            self.process = PromptProcess(executable, desktop)
+            return self.process
+
+        session = hb.HiddenSession(Path("CLIPStudioPaint.exe"), self.desktop, self.guard,
+                                   processes=lambda: [], process_factory=factory)
+        session.main_window = lambda: 77 if self.process.alive else 0  # type: ignore[method-assign]
+        session.tree_wait_seconds = 0
+        session.prompt_poll_seconds = 0
+        session.unknown_prompt_grace_seconds = 0
+
+        def click(hwnd, x, y):
+            test.clicks.append((hwnd, x, y))
+            test.prompts_left -= 1
+            if not test.prompts_left:
+                test.process.alive = False
+
+        session._post_click = click  # type: ignore[method-assign]
+        session.start()
+        session._stop_monitor()
+        return session
+
+    def test_close_answers_do_not_save_and_restores(self) -> None:
+        session = self.make()
+        report = session.close(force=False, timeout_seconds=2)
+        self.assertTrue(report["closed"])
+        self.assertEqual(self.clicks, [(self.PROMPT, 1117 + 180, 427 + 85)])  # the middle button
+        self.assertEqual(report["savePromptsAnswered"][0]["choice"], "doNotSave")
+        self.assertEqual(report["exitCode"], 0)
+        self.assertFalse(self.process.terminated)
+        self.assertEqual(self.guard.restores, 1)
+        self.assertIn("savePromptAnswered", [item["event"] for item in session.events])
+
+    def test_one_prompt_per_modified_document(self) -> None:
+        session = self.make(prompts=3)
+        report = session.close(force=False, timeout_seconds=2)
+        self.assertTrue(report["closed"])
+        self.assertEqual(len(self.clicks), 3)
+        self.assertEqual(len(report["savePromptsAnswered"]), 3)
+
+    def test_an_unrecognized_prompt_is_reported_without_waiting_out_the_timeout(self) -> None:
+        session = self.make()
+        self.prompt = prompt_image(buttons=1)
+        started = time.monotonic()
+        report = session.close(force=False, timeout_seconds=30)
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertFalse(report["closed"])
+        self.assertEqual(report["reason"], "CSP shows a window the session does not answer at close")
+        self.assertEqual(self.clicks, [])
+        self.assertEqual(session.state, "running")
+        report = session.close(force=True, timeout_seconds=30)
+        self.assertTrue(report["closed"])
+        self.assertTrue(self.process.terminated)
+        self.assertEqual(self.guard.restores, 1)
+
+    def test_a_window_of_another_kind_is_never_clicked(self) -> None:
+        for name, change in (
+            ("title", lambda: self.titles.__setitem__(self.PROMPT, "Image sequence export settings")),
+            ("class", lambda: self.classes.__setitem__(self.PROMPT, "#32770")),
+        ):
+            with self.subTest(name=name):
+                self.setUp_again()
+                change()
+                session = self.make()
+                report = session.close(force=False, timeout_seconds=2)
+                self.assertFalse(report["closed"])
+                self.assertEqual(self.clicks, [])
+                session.close(force=True, timeout_seconds=0)
+
+    def setUp_again(self) -> None:
+        self.closes.clear()
+        self.clicks.clear()
+        self.classes[self.PROMPT] = MAIN_CLASS + hb.CSP_DIALOG_CLASS_SUFFIX
+        self.titles[self.PROMPT] = "CLIP STUDIO PAINT EX"
+
+    def test_a_prompt_shown_before_the_close_is_not_answered(self) -> None:
+        session = self.make()
+        self.prompt_shown_before = True
+        report = session.close(force=False, timeout_seconds=0.3)
+        self.assertFalse(report["closed"])
+        self.assertEqual(self.clicks, [])
+        session.close(force=True, timeout_seconds=0)
+
+    def exit_on_close_message(self, count: int) -> None:
+        process = self.process
+        process.wait = lambda _seconds: (process.__setattr__("alive", len(self.closes) < count)  # type: ignore[method-assign]
+                                         or not process.alive)
+
+    def test_an_ignored_close_is_posted_again(self) -> None:
+        session = self.make(prompts=0)
+        session.repost_close_seconds = 0
+        self.exit_on_close_message(3)
+        report = session.close(force=False, timeout_seconds=2)
+        self.assertTrue(report["closed"])
+        self.assertEqual(self.closes, [77, 77, 77])
+        self.assertEqual(report["closeMessages"], 3)
+        self.assertEqual(self.clicks, [])
+        self.assertIn("closeReposted", [item["event"] for item in session.events])
+
+    def test_after_the_answer_a_later_close_ends_csp(self) -> None:
+        # As seen live: Do Not Save closes the document, and CSP keeps running
+        # until the next WM_CLOSE.
+        session = self.make()
+        session.repost_close_seconds = 0
+        answer = session._post_click
+
+        def answer_and_stay(hwnd, x, y):
+            answer(hwnd, x, y)
+            self.process.alive = True
+
+        session._post_click = answer_and_stay  # type: ignore[method-assign]
+        self.exit_on_close_message(2)
+        report = session.close(force=False, timeout_seconds=2)
+        self.assertTrue(report["closed"])
+        self.assertEqual(len(report["savePromptsAnswered"]), 1)
+        self.assertEqual(self.closes, [77, 77])
+        self.assertEqual(report["exitCode"], 0)
+
+    def test_no_close_is_posted_over_a_prompt(self) -> None:
+        session = self.make()
+        session.repost_close_seconds = 0
+        self.prompt = prompt_image(buttons=1)
+        session.unknown_prompt_grace_seconds = 0.2
+        report = session.close(force=False, timeout_seconds=2)
+        self.assertFalse(report["closed"])
+        self.assertEqual(self.closes, [77])
+        session.close(force=True, timeout_seconds=0)
+
+    def test_a_busy_worker_falls_back_to_ending_csp_when_forced(self) -> None:
+        session = self.make()
+        self.desktop.busy = True
+        report = session.close(force=False, timeout_seconds=2)
+        self.assertFalse(report["closed"])
+        self.assertIn("worker is busy", report["reason"])
+        report = session.close(force=True, timeout_seconds=2)
+        self.assertTrue(report["closed"])
+        self.assertTrue(self.process.terminated)
+        self.assertEqual(self.clicks, [])
+
+
+class TryCallTests(unittest.TestCase):
+    def make_worker(self):
+        desktop = hb.HiddenDesktop()
+
+        def loop():
+            while True:
+                item = desktop._calls.get()
+                if item is None:
+                    return
+                function, args, kwargs, done, box = item
+                try:
+                    box.append((True, function(*args, **kwargs)))
+                except BaseException as exc:
+                    box.append((False, exc))
+                done.set()
+
+        desktop._thread = threading.Thread(target=loop, daemon=True)
+        desktop._thread.start()
+        self.addCleanup(lambda: desktop._calls.put(None))
+        return desktop
+
+    def test_a_free_worker_runs_the_call(self) -> None:
+        desktop = self.make_worker()
+        self.assertEqual(desktop.try_call(lambda a, b: a + b, 2, 40, 2), (True, 42))
+
+    def test_a_busy_worker_abandons_the_call(self) -> None:
+        desktop = self.make_worker()
+        release = threading.Event()
+        desktop._calls.put((release.wait, (5,), {}, threading.Event(), []))
+        ran: list[int] = []
+        self.assertEqual(desktop.try_call(lambda: ran.append(1), 0.05), (False, None))
+        release.set()
+        self.assertEqual(desktop.try_call(lambda: "after", 2), (True, "after"))
+        self.assertEqual(ran, [])
 
 
 class CspWindowClassTests(unittest.TestCase):
@@ -423,7 +797,7 @@ class HiddenControllerTests(unittest.TestCase):
         self.controller._hidden_hooks = MagicMock()
 
     def test_unverified_tools_are_refused_before_they_run(self) -> None:
-        for name in ("scroll", "type_text", "window_action", "capture_new_dialog", "confirm_blank_comic",
+        for name in ("scroll", "window_action", "capture_new_dialog", "confirm_blank_comic",
                      "choose_page_copy_warning", "accept_cst_conversion_warning"):
             operation = getattr(self.controller, name)
             with self.subTest(name=name), self.assertRaises(BridgeError) as raised:
@@ -431,9 +805,21 @@ class HiddenControllerTests(unittest.TestCase):
             self.assertEqual(raised.exception.code, "E_CAPABILITY_UNAVAILABLE")
             self.assertIn("hidden-desktop mode", str(raised.exception))
         for identifier, parameters in (("csp_scroll", {"x": 0.5, "y": 0.5, "region": "client", "delta": 1}),
-                                       ("csp_type_text", {"text": "a"})):
-            with self.subTest(identifier=identifier), self.assertRaises(BridgeError):
+                                       ("csp_type_text", {"text": "two\nlines"}),
+                                       ("csp_type_text", {"text": "tab\there"}),
+                                       ("csp_type_text", {"text": "\U0001F600"})):
+            with self.subTest(identifier=identifier, parameters=parameters), self.assertRaises(BridgeError):
                 self.controller._normalize_input_binding(identifier, parameters)
+
+    def test_typed_text_is_available_for_printable_text(self) -> None:
+        self.assertNotIn("type_text", controller_module._HIDDEN_DISABLED_OPERATIONS)
+        _binding, normalized, _metadata = self.controller._normalize_input_binding(
+            "csp_type_text", {"text": "Ab \u30c6\u30b9\u30c8 \u00e9"})
+        self.assertEqual(normalized["text"], "Ab \u30c6\u30b9\u30c8 \u00e9")
+        # The foreground backend keeps its wider rule: newlines are still typed there.
+        self.controller.settings = replace(self.controller.settings, backend="foreground")
+        _binding, normalized, _metadata = self.controller._normalize_input_binding("csp_type_text", {"text": "a\nb"})
+        self.assertEqual(normalized["text"], "a\nb")
 
     def test_operations_run_on_the_worker_and_reset_input(self) -> None:
         calls = []

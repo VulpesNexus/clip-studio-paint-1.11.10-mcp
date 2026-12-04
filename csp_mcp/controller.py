@@ -38,7 +38,6 @@ _SEQUENCE_SAFE_COMMANDS = {"edit.undo", "edit.redo", "selection.all", "selection
 # covers CSP's own dialogs there, so the profiled dialog tools are not needed.
 _HIDDEN_DISABLED_OPERATIONS = {
     "scroll": "the mouse wheel was not verified there",
-    "type_text": "typed text and IME input were not verified there",
     "window_action": "window state changes were not verified there",
     "cancel_expanded_new_dialog": "use csp_cancel; CSP's own dialogs take generic input there",
     "new_dialog_owner_diagnostic": "the profiled New-dialog tools were not verified there",
@@ -61,7 +60,7 @@ _HIDDEN_DISABLED_OPERATIONS = {
     "capture_page_copy_warning": "the page-copy warning tools were not verified there",
     "choose_page_copy_warning": "the page-copy warning tools were not verified there",
 }
-_HIDDEN_DISABLED_PREFLIGHT = {"csp_scroll", "csp_type_text"}
+_HIDDEN_DISABLED_PREFLIGHT = {"csp_scroll"}
 _MAX_HASH_BYTES = 8 * 1024 * 1024 * 1024
 _HASH_TIMEOUT_SECONDS = 30.0
 
@@ -1142,9 +1141,12 @@ class CspController:
                 "limits": "single left-button clicks and left drags only" if hidden else None,
             },
             "unicodeText": {
-                "available": not hidden and profile_matches and input_capture_ready,
-                "backend": "KEYEVENTF_UNICODE",
-                "reason": "disabled in hidden-desktop mode" if hidden else None,
+                "available": profile_matches and input_capture_ready,
+                "backend": "posted WM_CHAR (hidden desktop)" if hidden else "KEYEVENTF_UNICODE",
+                "limits": (
+                    "printable Basic Multilingual Plane characters to the focused CSP window "
+                    "(a Text-tool edit or CSP's own field); no IME composition"
+                ) if hidden else None,
             },
             "mouseWheel": {
                 "available": not hidden and profile_matches and input_capture_ready,
@@ -3065,6 +3067,10 @@ class CspController:
                     "text contains an isolated Unicode surrogate",
                     stage="validation",
                 ) from exc
+            if self.settings.hidden:
+                from .hidden_backend import check_typed_text
+
+                check_typed_text(text)
             normalized = {"text": text}
             metadata["description"] = "Type the exact Unicode text into the currently focused CSP field."
         elif identifier == "csp_navigation_key":

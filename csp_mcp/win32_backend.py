@@ -1942,7 +1942,11 @@ def send_unicode_text(
     expected_last_input_tick: int | None = None,
 ) -> None:
     if _HIDDEN is not None:
-        raise _hidden_unsupported("csp_type_text is disabled in hidden-desktop mode: typed text and IME input were not verified there")
+        # Posted WM_CHAR to CSP's focus window, never KEYEVENTF_UNICODE through
+        # SendInput: verified there for the Text tool and CSP's own fields.
+        _assert_initial_input_authority(target, expected_last_input_tick)
+        _HIDDEN.type_text(text, cancel_event)
+        return
     encoded = text.encode("utf-16-le")
     units = [int.from_bytes(encoded[i:i + 2], "little") for i in range(0, len(encoded), 2)]
     completed_units = 0

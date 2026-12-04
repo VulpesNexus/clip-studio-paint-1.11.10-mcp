@@ -4,8 +4,10 @@ Verified live on 2026-12-04 with CSP EX 1.11.10 on a never-switched desktop (see
 docs/HIDDEN_DESKTOP.md): startup without dialogs, posted shortcuts with a shared
 key state, posted left-button clicks and drags, PrintWindow captures of the main
 window and of every dialog, the native Open and Save As dialogs driven by
-messages, and WM_CLOSE.  Nothing here calls SendInput, SetForegroundWindow, or
-SetCursorPos, and nothing touches the desktop the user works on.
+messages, WM_CHAR text into the Text tool and CSP's own fields, CSP's
+save-changes prompt answered by a posted click, and WM_CLOSE.  Nothing here calls
+SendInput, SetForegroundWindow, or SetCursorPos, and nothing touches the desktop
+the user works on.
 
 Threading: a thread can join a desktop with SetThreadDesktop only while it owns no
 windows or hooks, and AttachThreadInput (needed for the shared key state) works
@@ -104,7 +106,7 @@ CREATE_SUSPENDED = 0x00000004
 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
 STILL_ACTIVE = 259
 WM_CLOSE = 0x0010
-WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP = 0x0100, 0x0101, 0x0104, 0x0105
+WM_KEYDOWN, WM_KEYUP, WM_CHAR, WM_SYSKEYDOWN, WM_SYSKEYUP = 0x0100, 0x0101, 0x0102, 0x0104, 0x0105
 WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP = 0x0200, 0x0201, 0x0202
 MK_LBUTTON = 0x0001
 PW_RENDERFULLCONTENT = 0x2
@@ -128,6 +130,8 @@ KEY_GAP_SECONDS = 0.05
 MODIFIER_HOLD_SECONDS = 0.2
 MODIFIER_TAIL_SECONDS = 0.1
 CLICK_PRESS_SECONDS = 0.08
+# Gap between posted WM_CHAR messages, as in the recipe verified on 2026-12-04.
+TEXT_GAP_SECONDS = 0.03
 HIDDEN_INPUT_TICK = 0
 HIDDEN_IDLE_MS = 0x7FFFFFFF
 
@@ -139,6 +143,29 @@ def unsupported(message: str) -> BridgeError:
         details={"backend": "hidden"},
         recovery=["Use a tool verified in hidden-desktop mode (docs/HIDDEN_DESKTOP.md)"],
     )
+
+
+def check_typed_text(text: str) -> None:
+    """Refuse text that the verified WM_CHAR route does not cover.
+
+    Verified: printable characters, Latin and Japanese, posted one WM_CHAR each,
+    which never passes through an IME.  Not verified, so refused: control
+    characters (Enter, Tab, Backspace go through csp_navigation_key), and
+    characters outside the Basic Multilingual Plane, which would need a
+    surrogate pair of WM_CHAR messages.
+    """
+    for index, character in enumerate(text):
+        code = ord(character)
+        if code < 0x20 or 0x7F <= code < 0xA0:
+            raise unsupported(
+                f"Character {index} is a control character; in hidden-desktop mode csp_type_text posts printable "
+                "characters only (use csp_navigation_key for Enter, Tab, and Backspace)"
+            )
+        if 0xD800 <= code <= 0xDFFF or code > 0xFFFF:
+            raise unsupported(
+                f"Character {index} is outside the Basic Multilingual Plane; such characters were not verified in "
+                "hidden-desktop mode"
+            )
 
 
 class GUITHREADINFO(ctypes.Structure):
@@ -431,6 +458,36 @@ class HiddenDesktop:
             raise value
         return value
 
+    def try_call(self, function: Callable[..., Any], timeout: float, *args: Any) -> tuple[bool, Any]:
+        """Run on the worker if it frees up within ``timeout``; ``(False, None)`` otherwise.
+
+        For callers that must not wait behind a stuck call (a forced close).  A
+        call that times out is abandoned: when the worker reaches it, it does nothing.
+        """
+        if self.on_worker():
+            return True, function(*args)
+        thread = self._thread
+        if thread is None or not thread.is_alive():
+            return False, None
+        abandoned = threading.Event()
+
+        def guarded() -> Any:
+            if abandoned.is_set():
+                return None
+            return function(*args)
+
+        done = threading.Event()
+        box: list[tuple[bool, Any]] = []
+        self._calls.put((guarded, (), {}, done, box))
+        if not done.wait(timeout):
+            abandoned.set()
+            if not done.is_set():
+                return False, None
+        ok, value = box[0]
+        if not ok:
+            raise value
+        return True, value
+
     def windows(self) -> list[int]:
         """Top-level windows of the hidden desktop, top of the z-order first."""
         found: list[int] = []
@@ -496,6 +553,88 @@ def is_csp_window(hwnd: int) -> bool:
     """A CSP window, or a child of one: judged by the class of its root window."""
     root = int(user32.GetAncestor(hwnd, 2) or 0) or hwnd  # GA_ROOT
     return is_csp_class(_class(root))
+
+
+# CSP's own dialogs (New, and the save-changes prompt) share this class: the main
+# window's class plus a fixed suffix.  Mirrors win32_backend.NEW_DIALOG_CLASS_SUFFIX.
+CSP_DIALOG_CLASS_SUFFIX = "-6571DDC4-B3AA-45e4-9D35-57C0C1E90AD5"
+_PROMPT_TITLE = re.compile(r"^CLIP STUDIO PAINT(?: (?:EX|PRO|DEBUT))?$")
+# The save-changes prompt seen on 2026-12-04 (325 x 109 at 96 dpi): three buttons
+# of 78 x 19 pixels, 12 pixels apart, the last 15 pixels from the right edge,
+# reading Save..., Do Not Save, Cancel.  The width grows with the document name.
+PROMPT_MIN_SIZE = (200, 80)
+PROMPT_MAX_SIZE = (1200, 240)
+PROMPT_BUTTON_MIN_WIDTH = 40
+PROMPT_BUTTON_MIN_ROWS = 8
+PROMPT_RIGHT_MARGIN_MAX = 40
+
+
+def is_save_prompt_window(class_name: str, title: str, main_class: str, size: tuple[int, int]) -> bool:
+    """CSP's own dialog class, the bare product name as title, a prompt-sized window."""
+    width, height = size
+    return bool(
+        main_class and is_csp_class(main_class) and class_name == main_class + CSP_DIALOG_CLASS_SUFFIX
+        and _PROMPT_TITLE.match(title)
+        and PROMPT_MIN_SIZE[0] <= width <= PROMPT_MAX_SIZE[0] and PROMPT_MIN_SIZE[1] <= height <= PROMPT_MAX_SIZE[1]
+    )
+
+
+def _button_row(pixels: Any, width: int, y: int) -> list[tuple[int, int]] | None:
+    """The three button spans of one scanline, or None when the row is not such a row."""
+    background = pixels[4, y]
+    spans: list[tuple[int, int]] = []
+    x = 0
+    while x < width:
+        if pixels[x, y] == background:
+            x += 1
+            continue
+        start = x
+        while x < width and pixels[x, y] != background:
+            x += 1
+        if x - start >= PROMPT_BUTTON_MIN_WIDTH:
+            spans.append((start, x - 1))
+    if len(spans) != 3:
+        return None
+    widths = [right - left for left, right in spans]
+    gaps = [spans[1][0] - spans[0][1], spans[2][0] - spans[1][1]]
+    if max(widths) - min(widths) > 2 or abs(gaps[0] - gaps[1]) > 2 or min(gaps) < 4:
+        return None
+    if width - 1 - spans[2][1] > PROMPT_RIGHT_MARGIN_MAX or spans[0][0] < width // 8:
+        return None
+    return spans
+
+
+def save_prompt_buttons(image: Any) -> list[tuple[int, int, int, int]] | None:
+    """The (left, top, right, bottom) boxes of the prompt's three buttons, left to right.
+
+    Reads the layout, not the labels or colors: a band of at least eight rows in
+    the lower half where exactly three equal, evenly spaced boxes stand out from
+    the dialog's background, right-aligned.  Anything else returns None.
+    """
+    rgb = image.convert("RGB")
+    width, height = rgb.size
+    pixels = rgb.load()
+    best: list[tuple[int, list[tuple[int, int]]]] = []
+    run: list[tuple[int, list[tuple[int, int]]]] = []
+    for y in range(height // 2, height):
+        spans = _button_row(pixels, width, y)
+        if spans is not None and run and all(
+            abs(a[0] - b[0]) <= 2 and abs(a[1] - b[1]) <= 2 for a, b in zip(spans, run[-1][1])
+        ) and y == run[-1][0] + 1:
+            run.append((y, spans))
+        else:
+            run = [(y, spans)] if spans is not None else []
+        if len(run) > len(best):
+            best = list(run)
+    if len(best) < PROMPT_BUTTON_MIN_ROWS:
+        return None
+    top, bottom = best[0][0], best[-1][0]
+    boxes = []
+    for index in range(3):
+        lefts = sorted(spans[index][0] for _y, spans in best)
+        rights = sorted(spans[index][1] for _y, spans in best)
+        boxes.append((lefts[len(lefts) // 2], top, rights[len(rights) // 2], bottom))
+    return boxes
 
 
 def _paintable(hwnd: int) -> bool:
@@ -564,6 +703,7 @@ class HiddenSession:
         self.last_restore: dict[str, Any] | None = None
         self._closing = False
         self._close_posted_at = 0.0
+        self._close_before: set[int] | None = None
         self._monitor: threading.Thread | None = None
         self._monitor_stop = threading.Event()
 
@@ -636,6 +776,8 @@ class HiddenSession:
             self.process = process
             self.state = "running"
             self._closing = False
+            self._close_posted_at = 0.0
+            self._close_before = None
             self._event("started", processId=process.pid)
             self._start_monitor()
             return {"alreadyRunning": False, "processId": process.pid, "snapshot": snapshot, "desktop": self.desktop.name}
@@ -690,6 +832,127 @@ class HiddenSession:
                 return seen | {root_pid}
             time.sleep(0.25)
 
+    # ----- the save-changes prompt -----
+    prompt_poll_seconds = 0.25
+    prompt_call_timeout_seconds = 5.0
+    # A window CSP opens while closing that is not a recognized save prompt ends the
+    # wait once it has stayed this long: it will not go away by itself.
+    unknown_prompt_grace_seconds = 3.0
+    # Seen on 2026-12-04: one WM_CLOSE closes CSP's documents (raising the save
+    # prompt for a changed one) but often leaves CSP running with no window in
+    # view; a later WM_CLOSE then ends it with exit code 0.  So while CSP runs and
+    # shows no new window, WM_CLOSE is posted again at this interval.
+    repost_close_seconds = 5.0
+    max_prompt_answers = 32
+
+    def _new_windows(self, before: set[int]) -> list[int]:
+        pid = self.pid
+        return [hwnd for hwnd in self.desktop.windows()
+                if hwnd not in before and pid and _pid_of(hwnd) == pid and _paintable(hwnd)
+                and is_csp_class(_class(hwnd))]
+
+    def _answer_save_prompt(self, before: set[int], main_class: str) -> dict[str, Any] | None:
+        """On the worker: find CSP's save-changes prompt and click Do Not Save.
+
+        Every document in the hidden CSP belongs to this session, which could keep
+        it only through Save As, so answering Do Not Save at close discards nothing
+        a caller could still have saved there.  The prompt must be exactly one new
+        window of CSP's own dialog class with the product name as its title and the
+        three-button layout; anything else is reported, not clicked.
+        """
+        new = self._new_windows(before)
+        if not new:
+            return None
+        described = []
+        for hwnd in new:
+            buffer = ctypes.create_unicode_buffer(256)
+            user32.InternalGetWindowText(hwnd, buffer, 256)
+            left, top, right, bottom = _rect(hwnd)
+            described.append({"hwnd": hwnd, "className": _class(hwnd), "title": buffer.value,
+                              "rect": [left, top, right, bottom]})
+        prompts = [item for item in described if is_save_prompt_window(
+            item["className"], item["title"], main_class,
+            (item["rect"][2] - item["rect"][0], item["rect"][3] - item["rect"][1]))]
+        if len(prompts) != 1 or len(described) != 1:
+            return {"unrecognized": described}
+        prompt = prompts[0]
+        from PIL import Image
+
+        pixels, width, height = print_window(prompt["hwnd"])
+        image = Image.frombuffer("RGBA", (width, height), pixels, "raw", "BGRA", 0, 1)
+        boxes = save_prompt_buttons(image)
+        if boxes is None:
+            return {"unrecognized": described, "why": "the three-button layout was not found"}
+        left, top, right, bottom = boxes[1]
+        x = prompt["rect"][0] + (left + right) // 2
+        y = prompt["rect"][1] + (top + bottom) // 2
+        self._post_click(prompt["hwnd"], x, y)
+        return {"answered": {"choice": "doNotSave", "title": prompt["title"], "size": [width, height],
+                             "button": list(boxes[1])}}
+
+    def _post_click(self, hwnd: int, x: int, y: int) -> None:
+        """A posted left click at a screen point of one window, as the verified recipe did."""
+        point = wt.POINT(x, y)
+        user32.ScreenToClient(hwnd, ctypes.byref(point))
+        lparam = ((point.y & 0xFFFF) << 16) | (point.x & 0xFFFF)
+        me = int(kernel32.GetCurrentThreadId())
+        thread = _thread_of(hwnd)
+        attached = bool(thread and thread != me and user32.AttachThreadInput(me, thread, True))
+        try:
+            for message, wparam in ((WM_MOUSEMOVE, 0), (WM_LBUTTONDOWN, MK_LBUTTON), (WM_LBUTTONUP, 0)):
+                if not user32.PostMessageW(hwnd, message, wparam, lparam):
+                    raise BridgeError("E_PARTIAL_COMPLETION", "A click on CSP's save prompt was refused",
+                                      state_change="possible")
+                if message == WM_LBUTTONDOWN:
+                    time.sleep(CLICK_PRESS_SECONDS)
+        finally:
+            if attached:
+                user32.AttachThreadInput(me, thread, False)
+
+    def _await_exit(self, process: Any, timeout: float, before: set[int], main_class: str) -> dict[str, Any]:
+        """Wait for CSP to exit after WM_CLOSE, answering its save prompts on the way."""
+        answered: list[dict[str, Any]] = []
+        last_post = time.monotonic()
+        deadline = last_post + timeout
+        unknown_since = 0.0
+        unknown: Any = None
+        posts = 1
+        while True:
+            if process.wait(min(self.prompt_poll_seconds, max(0.0, deadline - time.monotonic()))):
+                return {"outcome": "exited", "answered": answered, "closeMessages": posts}
+            if time.monotonic() >= deadline:
+                return {"outcome": "timeout", "answered": answered, "unrecognized": unknown, "closeMessages": posts}
+            try:
+                ran, found = self.desktop.try_call(self._answer_save_prompt, self.prompt_call_timeout_seconds,
+                                                   before, main_class)
+            except Exception as exc:  # a vanished window mid-check: look again
+                ran, found = True, {"unrecognized": None, "why": type(exc).__name__}
+            if not ran:
+                return {"outcome": "workerBusy", "answered": answered, "closeMessages": posts}
+            if found and "answered" in found:
+                answered.append(found["answered"])
+                self._event("savePromptAnswered", **found["answered"])
+                unknown_since, unknown = 0.0, None
+                if len(answered) >= self.max_prompt_answers:
+                    return {"outcome": "tooManyPrompts", "answered": answered, "closeMessages": posts}
+                last_post = time.monotonic()  # the answer resumes the close: give it a moment
+                deadline = last_post + timeout
+                continue
+            if found and "unrecognized" in found:
+                unknown = found
+                unknown_since = unknown_since or time.monotonic()
+                if time.monotonic() - unknown_since >= self.unknown_prompt_grace_seconds:
+                    return {"outcome": "unrecognizedPrompt", "answered": answered, "unrecognized": found,
+                            "closeMessages": posts}
+            else:
+                unknown_since, unknown = 0.0, None
+                if time.monotonic() - last_post >= self.repost_close_seconds:
+                    last_post = time.monotonic()
+                    main = self.main_window()
+                    if main and user32.PostMessageW(main, WM_CLOSE, 0, 0):
+                        posts += 1
+                        self._event("closeReposted", count=posts)
+
     def close(self, *, force: bool, timeout_seconds: float | None = None, reason: str = "requested",
               restore: bool = True) -> dict[str, Any]:
         with self._lock:
@@ -700,27 +963,51 @@ class HiddenSession:
             timeout = self.close_timeout_seconds if timeout_seconds is None else timeout_seconds
             self._closing = True
             self.state = "closing"
+            answered: list[dict[str, Any]] = []
+            close_messages = 0
             if process.running():
                 main = self.main_window()
-                if force and time.monotonic() - self._close_posted_at < 600:
+                main_class = _class(main) if main else ""
+                retry = time.monotonic() - self._close_posted_at < 600 and self._close_before is not None
+                if force and retry:
                     # An earlier close already waited on a prompt: do not wait again.
                     timeout = min(timeout, 5)
+                # Windows shown before the first WM_CLOSE are not prompts it raised (a
+                # hidden window that CSP shows again for the prompt still counts as new).
+                if retry:
+                    before = set(self._close_before or ())
+                else:
+                    before = {hwnd for hwnd in self.desktop.windows() if user32.IsWindowVisible(hwnd)} if main else set()
+                    self._close_before = before
                 # PostMessage reaches a window on another desktop of the same session.
                 posted = bool(main and user32.PostMessageW(main, WM_CLOSE, 0, 0))
+                waited: dict[str, Any] = {"outcome": "notPosted", "answered": []}
                 if posted:
                     self._close_posted_at = time.monotonic()
-                if not (posted and process.wait(timeout)):
+                    waited = self._await_exit(process, timeout, before, main_class)
+                answered = waited["answered"]
+                close_messages = waited.get("closeMessages", 0)
+                if waited["outcome"] != "exited":
                     if not force:
                         self.state = "running"
                         self._closing = False
+                        reasons = {
+                            "notPosted": "WM_CLOSE could not be posted to CSP's main window",
+                            "timeout": "CSP did not exit after WM_CLOSE; a prompt may be open",
+                            "unrecognizedPrompt": "CSP shows a window the session does not answer at close",
+                            "workerBusy": "CSP shows a prompt, but the worker is busy with another call",
+                            "tooManyPrompts": "CSP kept asking to save after every answer",
+                        }
                         return {
                             "closed": False,
-                            "reason": "CSP did not exit after WM_CLOSE; a prompt may be open"
-                            if posted else "WM_CLOSE could not be posted to CSP's main window",
+                            "reason": reasons[waited["outcome"]],
+                            "savePromptsAnswered": answered,
+                            "closeMessages": waited.get("closeMessages", 0),
+                            "unrecognized": waited.get("unrecognized"),
                             "visibleWindows": self.visible_windows(),
                         }
                     process.terminate_tree()
-                    self._event("terminated", processId=process.pid, reason=reason)
+                    self._event("terminated", processId=process.pid, reason=reason, waited=waited["outcome"])
             exit_code = process.exit_code()
             self._stop_monitor()
             own = self._wait_own_tree_gone(int(process.pid))
@@ -729,7 +1016,8 @@ class HiddenSession:
             self._event("closed", exitCode=exit_code, reason=reason)
             self._record_end_state()
             report = self._restore_if_possible(exclude=own) if restore else self._defer("not requested")
-            return {"closed": True, "wasRunning": True, "exitCode": exit_code, "restore": report}
+            return {"closed": True, "wasRunning": True, "exitCode": exit_code, "savePromptsAnswered": answered,
+                    "closeMessages": close_messages, "restore": report}
 
     def _record_end_state(self) -> None:
         try:
@@ -1146,6 +1434,60 @@ class HiddenHooks:
                 raise unsupported("Hardware input records are not available in hidden-desktop mode")
         if not self._holding():
             self._detach()
+
+    def text_target(self) -> int:
+        """The CSP window that holds the keyboard focus, if typed text may go there.
+
+        In the Text tool the focus is CSP's main window itself; in CSP's own dialogs
+        it is a field inside them.  A standard #32770 dialog (a file dialog) never
+        qualifies: paths go through csp_native_file_dialog only.
+        """
+        focus = int(user32.GetFocus() or 0)
+        if not focus or _pid_of(focus) != self.pid:
+            return 0
+        root = int(user32.GetAncestor(focus, 2) or 0) or focus  # GA_ROOT
+        if _class(root) == "#32770" or _class(focus) == "#32770" or not _CSP_CLASS.match(_class(root)):
+            return 0
+        return focus
+
+    def type_text(self, text: str, cancel_event: threading.Event | None = None) -> int:
+        """Post one WM_CHAR per character to CSP's focus window; no IME, no key events."""
+        self.check_thread()
+        check_typed_text(text)
+        thread = self.ui_thread()
+        if not thread:
+            raise BridgeError("E_CSP_NOT_RUNNING", "The hidden CSP has no window to receive text", retryable=True)
+        sent = 0
+        with self._attached(thread):
+            target = self.text_target()
+            if not target:
+                raise BridgeError(
+                    "E_POLICY_DENIED",
+                    "No CSP field or Text-tool edit holds the focus; typed text goes only to CSP's own windows",
+                    retryable=True,
+                    details={"backend": "hidden"},
+                    recovery=["Click into the CSP field or start a Text-tool edit, capture, and retry"],
+                )
+            for character in text:
+                cancelled = cancel_event is not None and cancel_event.is_set()
+                if cancelled or self.text_target() != target:
+                    raise BridgeError(
+                        "E_PARTIAL_COMPLETION" if sent else ("E_CANCELLED" if cancelled else "E_USER_INTERRUPTED"),
+                        "Typed text was cancelled" if cancelled else "The CSP focus changed while text was posted",
+                        retryable=True,
+                        state_change="possible" if sent else "none",
+                        details={"completedCharacters": sent, "totalCharacters": len(text)},
+                        recovery=["Call csp_capture before retrying"],
+                    )
+                if not user32.PostMessageW(target, WM_CHAR, ord(character), 1):
+                    raise BridgeError(
+                        "E_PARTIAL_COMPLETION", "A posted character was refused", retryable=True,
+                        state_change="possible" if sent else "none",
+                        details={"completedCharacters": sent, "totalCharacters": len(text)},
+                    )
+                sent += 1
+                time.sleep(TEXT_GAP_SECONDS)
+        return target
 
     def reset_input(self) -> None:
         """Release anything a failed operation left held; called after every tool call."""
