@@ -12,10 +12,17 @@ dialog, select all and undo, save a .clip and a PNG into the exports root, close
 CSP, and require the settings restore to report zero differences.  The two saved
 files are deleted afterwards unless --keep-files is given.  ``--dry-run`` only
 creates the desktop and takes and discards a settings snapshot.
+
+With ``--text-tool``, ``--canvas``, and ``--commit-tool`` (points in the window
+capture's pixels, which depend on the workspace layout: the Text tool's button,
+a point on the page, and another tool's button), it also types text into a
+Text-tool edit before the saves, undoes it after them so that the document has
+unsaved changes, and then requires the close to answer CSP's save-changes prompt.
 """
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import sys
 import threading
@@ -29,6 +36,12 @@ from csp_mcp.controller import CspController  # noqa: E402
 from csp_mcp.errors import BridgeError  # noqa: E402
 
 BUDGET_SECONDS = 300
+TYPED_TEXT = "MCP \u30c6\u30ad\u30b9\u30c8 1.11"
+
+
+def capture_point(value: str) -> tuple[int, int]:
+    x, y = (int(part) for part in value.split(","))
+    return x, y
 
 
 class Run:
@@ -39,6 +52,7 @@ class Run:
         self.evidence = evidence
         self.log: list[dict] = []
         self.started = time.monotonic()
+        self.capture_size = (0, 0)
 
     def call(self, operation, *args):
         if time.monotonic() - self.started > BUDGET_SECONDS:
@@ -51,8 +65,11 @@ class Run:
         print(json.dumps(entry, ensure_ascii=False, default=str), flush=True)
 
     def capture(self, name: str) -> dict:
+        from PIL import Image
+
         public, png = self.call(self.controller.capture, 0, None, None)
         (self.evidence / f"{len(self.log):02d}-{name}.png").write_bytes(png)
+        self.capture_size = Image.open(io.BytesIO(png)).size
         return public
 
     def input_step(self, name: str, identifier: str, parameters: dict, execute, attempts: int = 3):
@@ -77,6 +94,25 @@ class Run:
         return self.input_step(
             command_id, "csp_run_command", {"command_id": command_id},
             lambda capture_id, token: self.call(self.controller.run_command, command_id, capture_id, token, 0),
+        )
+
+    def click(self, name: str, point: tuple[int, int], attempts: int = 3):
+        """A left click at a point of the window capture, through preflight and token."""
+        width, height = self.capture_size
+        x, y = round(point[0] / (width - 1), 4), round(point[1] / (height - 1), 4)
+        parameters = {"x": x, "y": y, "region": "window", "button": "left", "count": 1}
+        return self.input_step(
+            name, "csp_click", parameters,
+            lambda capture_id, token: self.call(self.controller.click, x, y, "window", "left", 1,
+                                                capture_id, token, 0),
+            attempts,
+        )
+
+    def type_text(self, name: str, text: str, attempts: int = 5):
+        return self.input_step(
+            name, "csp_type_text", {"text": text},
+            lambda capture_id, token: self.call(self.controller.type_text, text, capture_id, token, 0),
+            attempts,
         )
 
     def wait_for(self, predicate, timeout: float, what: str):
@@ -116,7 +152,13 @@ def main() -> int:
     parser.add_argument("--evidence", required=True, type=Path)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--keep-files", action="store_true")
+    parser.add_argument("--text-tool", type=capture_point, help="x,y of the Text tool's button in the capture")
+    parser.add_argument("--canvas", type=capture_point, help="x,y of a point on the page in the capture")
+    parser.add_argument("--commit-tool", type=capture_point, help="x,y of another tool's button in the capture")
     args = parser.parse_args()
+    text_points = (args.text_tool, args.canvas, args.commit_tool)
+    if any(text_points) and not all(text_points):
+        parser.error("--text-tool, --canvas, and --commit-tool go together")
     args.evidence.mkdir(parents=True, exist_ok=True)
 
     foreign = hidden_backend.csp_processes(hidden_backend.list_processes())
@@ -141,6 +183,7 @@ def main() -> int:
     clip_path = exports / f"hidden-acceptance-{stamp}.clip"
     png_path = exports / f"hidden-acceptance-{stamp}.png"
     outcome: dict = {"ok": False}
+    with_text = all(text_points)
     try:
         health = run.call(run.controller.health)["result"]
         run.note("health", backend=health["backend"], shortcutsSupported=health["shortcutProfile"]["supported"])
@@ -177,27 +220,50 @@ def main() -> int:
             undoDifference=run.call(run.controller.compare_captures, before["captureId"], undone["captureId"])["result"],
         )
 
+        if with_text:
+            run.click("text-tool", args.text_tool)
+            time.sleep(0.5)
+            run.capture("text-tool-selected")
+            run.click("text-start", args.canvas)
+            time.sleep(1.0)
+            # The text caret blinks, so a capture may not match the next one: retry.
+            typed_result = run.type_text("type-text", TYPED_TEXT)
+            time.sleep(1.0)
+            run.capture("typed")
+            run.note("typed", characters=typed_result["result"].get("charactersSent"))
+            # Another tool ends the edit: CSP ignored WM_CLOSE while a Text-tool edit was open.
+            run.click("text-commit", args.commit_tool, attempts=5)
+            time.sleep(1.0)
+            run.capture("text-committed")
+
         clip = run.save_as(clip_path)
         png = run.save_as(png_path)
         run.capture("after-saves")
         outcome.update(clip=clip, png=png)
+        if with_text:
+            # Unsaved changes, so that closing raises CSP's save-changes prompt.
+            run.command("edit.undo")
+            time.sleep(0.8)
+            run.capture("unsaved-change")
     except Exception as exc:
         outcome["error"] = f"{type(exc).__name__}: {exc}"[:2000]
         run.note("error", error=outcome["error"])
     finally:
         close = run.call(run.controller.hidden_session_action, "close", False)["result"]
         if not close.get("closed"):
-            run.note("close-prompt", windows=close.get("visibleWindows"))
+            run.note("close-prompt", reason=close.get("reason"), unrecognized=close.get("unrecognized"),
+                     windows=close.get("visibleWindows"))
             close = run.call(run.controller.hidden_session_action, "close", True)["result"]
         # A launch that timed out has already closed CSP and restored the settings.
         restore = (close.get("restore") if close.get("wasRunning") else session.last_restore) or {}
-        run.note("closed", exitCode=close.get("exitCode"), restored=restore.get("restored"),
-                 residual=restore.get("residualDifferenceCount"),
+        run.note("closed", exitCode=close.get("exitCode"), savePromptsAnswered=close.get("savePromptsAnswered"),
+                 restored=restore.get("restored"), residual=restore.get("residualDifferenceCount"),
                  revertedFiles=restore.get("revertedFiles"),
                  registry={key: {name: len(items) for name, items in value.items()}
                            for key, value in (restore.get("registry") or {}).items()},
                  conflicts=restore.get("conflicts"), unrestorable=restore.get("unrestorable"))
         outcome["restore"] = restore
+        outcome["close"] = {key: close.get(key) for key in ("closed", "exitCode", "savePromptsAnswered")}
         run.controller.shutdown()
         if not args.keep_files:
             for path in (clip_path, png_path):
@@ -205,9 +271,13 @@ def main() -> int:
                     path.unlink()
     outcome["ok"] = bool("error" not in outcome and outcome["restore"].get("restored")
                          and outcome["restore"].get("residualDifferenceCount") == 0)
+    if with_text:
+        # The prompt must have been answered by the session, not ended by force.
+        outcome["ok"] = bool(outcome["ok"] and outcome["close"].get("exitCode") == 0
+                             and outcome["close"].get("savePromptsAnswered"))
     outcome["seconds"] = round(time.monotonic() - run.started, 1)
     (args.evidence / "acceptance.json").write_text(json.dumps({"outcome": outcome, "log": run.log}, indent=1,
-                                                              default=str), encoding="utf-8")
+                                                              ensure_ascii=False, default=str), encoding="utf-8")
     print(json.dumps({"ok": outcome["ok"], "seconds": outcome["seconds"]}))
     return 0 if outcome["ok"] else 1
 

@@ -78,7 +78,7 @@ The server defines 54 tools, all scoped to Clip Studio Paint. A running MCP proc
 
 ## Boundaries
 
-With the hidden backend, `csp_scroll`, `csp_type_text`, `csp_window_action`, and the profiled New-dialog, page-copy, and CST tools are disabled; see [hidden-desktop mode](HIDDEN_DESKTOP.md).
+With the hidden backend, `csp_scroll`, `csp_window_action`, and the profiled New-dialog, page-copy, and CST tools are disabled; `csp_type_text` takes printable characters only, with no IME; and closing through `csp_hidden_session` answers CSP's save-changes prompt with *Do Not Save*. See [hidden-desktop mode](HIDDEN_DESKTOP.md).
 
 
 The primitives cover visible windows, captures, limited keyboard and mouse input, registered commands and Auto Actions, and allowlisted file exchange. Ordinary atomic input tools pass through Codex's approval layer and require an exact, single-use token from `csp_preflight`. The dedicated New-dialog icon route has its own exact preflight and capture; its expanded-dialog Escape route is limited to one recovery key.

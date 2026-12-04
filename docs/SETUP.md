@@ -64,7 +64,7 @@ With the hidden backend, the live acceptance test starts CSP on the private desk
 & $Python -X utf8 .\tests\acceptance_hidden.py --evidence $env:TEMP\csp-hidden-acceptance
 ```
 
-`--dry-run` only creates the desktop and takes and discards a settings snapshot.
+`--dry-run` only creates the desktop and takes and discards a settings snapshot. `--text-tool`, `--canvas`, and `--commit-tool`, each an `x,y` point in the pixels of the window capture, add a Text-tool step: a click on the Text tool's button, a click on the page, typed text, and a click on another tool's button to end the edit, then, after the saves, an undo that leaves an unsaved change, so that the close has to answer CSP's save-changes prompt. The points depend on the workspace layout; take them from a capture of the startup window (the run writes one into the evidence folder).
 
 The optional interactive acceptance test restores and focuses CSP, opens its *Open* dialog, fills in the fixture path without submitting it, cancels that exact dialog, and compares captures:
 
