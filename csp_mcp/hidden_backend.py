@@ -136,35 +136,44 @@ HIDDEN_INPUT_TICK = 0
 HIDDEN_IDLE_MS = 0x7FFFFFFF
 
 
-def unsupported(message: str) -> BridgeError:
+def unsupported(message: str, *, stage: str = "operation") -> BridgeError:
     return BridgeError(
         "E_CAPABILITY_UNAVAILABLE",
         message,
+        stage=stage,
         details={"backend": "hidden"},
         recovery=["Use a tool verified in hidden-desktop mode (docs/HIDDEN_DESKTOP.md)"],
     )
 
 
-def check_typed_text(text: str) -> None:
+# Not printable: controls, format characters (bidi marks, zero-width joiners),
+# line and paragraph separators, surrogates, private use, and unassigned code
+# points, noncharacters included.
+_UNPRINTABLE_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn"})
+
+
+def check_typed_text(text: str, *, stage: str = "operation") -> None:
     """Refuse text that the verified WM_CHAR route does not cover.
 
     Verified: printable characters, Latin and Japanese, posted one WM_CHAR each,
-    which never passes through an IME.  Not verified, so refused: control
-    characters (Enter, Tab, Backspace go through csp_navigation_key), and
-    characters outside the Basic Multilingual Plane, which would need a
+    which never passes through an IME.  Not verified, so refused: characters
+    that are not printable (Enter, Tab, Backspace go through csp_navigation_key),
+    and characters outside the Basic Multilingual Plane, which would need a
     surrogate pair of WM_CHAR messages.
     """
+    import unicodedata
+
     for index, character in enumerate(text):
         code = ord(character)
-        if code < 0x20 or 0x7F <= code < 0xA0:
-            raise unsupported(
-                f"Character {index} is a control character; in hidden-desktop mode csp_type_text posts printable "
-                "characters only (use csp_navigation_key for Enter, Tab, and Backspace)"
-            )
-        if 0xD800 <= code <= 0xDFFF or code > 0xFFFF:
+        if code > 0xFFFF:
             raise unsupported(
                 f"Character {index} is outside the Basic Multilingual Plane; such characters were not verified in "
-                "hidden-desktop mode"
+                "hidden-desktop mode", stage=stage,
+            )
+        if unicodedata.category(character) in _UNPRINTABLE_CATEGORIES:
+            raise unsupported(
+                f"Character {index} (U+{code:04X}) is not printable; in hidden-desktop mode csp_type_text posts "
+                "printable characters only (use csp_navigation_key for Enter, Tab, and Backspace)", stage=stage,
             )
 
 
@@ -462,27 +471,36 @@ class HiddenDesktop:
         """Run on the worker if it frees up within ``timeout``; ``(False, None)`` otherwise.
 
         For callers that must not wait behind a stuck call (a forced close).  A
-        call that times out is abandoned: when the worker reaches it, it does nothing.
+        call that has not started when the time is up is abandoned: when the worker
+        reaches it, it does nothing.  A call that has started gets one more
+        ``timeout`` to finish; if it still has not, ``(False, "started")`` says that
+        it may yet act.
         """
         if self.on_worker():
             return True, function(*args)
         thread = self._thread
         if thread is None or not thread.is_alive():
             return False, None
-        abandoned = threading.Event()
+        lock = threading.Lock()
+        state = {"started": False, "abandoned": False}
 
         def guarded() -> Any:
-            if abandoned.is_set():
-                return None
+            with lock:
+                if state["abandoned"]:
+                    return None
+                state["started"] = True
             return function(*args)
 
         done = threading.Event()
         box: list[tuple[bool, Any]] = []
         self._calls.put((guarded, (), {}, done, box))
         if not done.wait(timeout):
-            abandoned.set()
-            if not done.is_set():
-                return False, None
+            with lock:
+                if not state["started"]:
+                    state["abandoned"] = True
+                    return False, None
+            if not done.wait(timeout):
+                return False, "started"
         ok, value = box[0]
         if not ok:
             raise value
@@ -530,6 +548,12 @@ def _thread_of(hwnd: int) -> int:
 def _class(hwnd: int) -> str:
     buffer = ctypes.create_unicode_buffer(256)
     user32.GetClassNameW(hwnd, buffer, 256)
+    return buffer.value
+
+
+def _title(hwnd: int) -> str:
+    buffer = ctypes.create_unicode_buffer(256)
+    user32.InternalGetWindowText(hwnd, buffer, 256)
     return buffer.value
 
 
@@ -703,7 +727,7 @@ class HiddenSession:
         self.last_restore: dict[str, Any] | None = None
         self._closing = False
         self._close_posted_at = 0.0
-        self._close_before: set[int] | None = None
+        self._close_appeared: set[int] | None = None
         self._monitor: threading.Thread | None = None
         self._monitor_stop = threading.Event()
 
@@ -777,7 +801,7 @@ class HiddenSession:
             self.state = "running"
             self._closing = False
             self._close_posted_at = 0.0
-            self._close_before = None
+            self._close_appeared = None
             self._event("started", processId=process.pid)
             self._start_monitor()
             return {"alreadyRunning": False, "processId": process.pid, "snapshot": snapshot, "desktop": self.desktop.name}
@@ -865,10 +889,8 @@ class HiddenSession:
             return None
         described = []
         for hwnd in new:
-            buffer = ctypes.create_unicode_buffer(256)
-            user32.InternalGetWindowText(hwnd, buffer, 256)
             left, top, right, bottom = _rect(hwnd)
-            described.append({"hwnd": hwnd, "className": _class(hwnd), "title": buffer.value,
+            described.append({"hwnd": hwnd, "className": _class(hwnd), "title": _title(hwnd),
                               "rect": [left, top, right, bottom]})
         prompts = [item for item in described if is_save_prompt_window(
             item["className"], item["title"], main_class,
@@ -887,7 +909,8 @@ class HiddenSession:
         x = prompt["rect"][0] + (left + right) // 2
         y = prompt["rect"][1] + (top + bottom) // 2
         self._post_click(prompt["hwnd"], x, y)
-        return {"answered": {"choice": "doNotSave", "title": prompt["title"], "size": [width, height],
+        return {"hwnd": prompt["hwnd"],
+                "answered": {"choice": "doNotSave", "title": prompt["title"], "size": [width, height],
                              "button": list(boxes[1])}}
 
     def _post_click(self, hwnd: int, x: int, y: int) -> None:
@@ -909,49 +932,84 @@ class HiddenSession:
             if attached:
                 user32.AttachThreadInput(me, thread, False)
 
+    # After a click, the prompt must go away within this long before anything else
+    # is clicked: a prompt still open would otherwise take a second, stale click.
+    prompt_hide_wait_seconds = 3.0
+
     def _await_exit(self, process: Any, timeout: float, before: set[int], main_class: str) -> dict[str, Any]:
-        """Wait for CSP to exit after WM_CLOSE, answering its save prompts on the way."""
+        """Wait for CSP to exit after WM_CLOSE, answering its save prompts on the way.
+
+        The windows are listed on the calling thread; the worker is asked only when
+        a new one shows, and a busy worker only means looking again on the next
+        pass, so a close with no prompt never depends on the worker.
+        """
         answered: list[dict[str, Any]] = []
         last_post = time.monotonic()
         deadline = last_post + timeout
         unknown_since = 0.0
         unknown: Any = None
         posts = 1
+        busy = False
+        click_may_land = False
+        clicked, clicked_at = 0, 0.0
+
+        def result(outcome: str, **extra: Any) -> dict[str, Any]:
+            report = {"outcome": outcome, "answered": answered, "closeMessages": posts, **extra}
+            if click_may_land:
+                report["clickMayStillLand"] = True
+            return report
+
         while True:
             if process.wait(min(self.prompt_poll_seconds, max(0.0, deadline - time.monotonic()))):
-                return {"outcome": "exited", "answered": answered, "closeMessages": posts}
+                return result("exited")
             if time.monotonic() >= deadline:
-                return {"outcome": "timeout", "answered": answered, "unrecognized": unknown, "closeMessages": posts}
-            try:
-                ran, found = self.desktop.try_call(self._answer_save_prompt, self.prompt_call_timeout_seconds,
-                                                   before, main_class)
-            except Exception as exc:  # a vanished window mid-check: look again
-                ran, found = True, {"unrecognized": None, "why": type(exc).__name__}
-            if not ran:
-                return {"outcome": "workerBusy", "answered": answered, "closeMessages": posts}
-            if found and "answered" in found:
-                answered.append(found["answered"])
-                self._event("savePromptAnswered", **found["answered"])
-                unknown_since, unknown = 0.0, None
-                if len(answered) >= self.max_prompt_answers:
-                    return {"outcome": "tooManyPrompts", "answered": answered, "closeMessages": posts}
-                last_post = time.monotonic()  # the answer resumes the close: give it a moment
-                deadline = last_post + timeout
-                continue
-            if found and "unrecognized" in found:
-                unknown = found
-                unknown_since = unknown_since or time.monotonic()
-                if time.monotonic() - unknown_since >= self.unknown_prompt_grace_seconds:
-                    return {"outcome": "unrecognizedPrompt", "answered": answered, "unrecognized": found,
-                            "closeMessages": posts}
-            else:
-                unknown_since, unknown = 0.0, None
+                return result("workerBusy" if busy else "timeout", unrecognized=unknown)
+            candidates = self._new_windows(before)
+            if self._close_appeared is not None:
+                self._close_appeared.update(candidates)
+            if clicked:
+                if clicked in candidates:
+                    if time.monotonic() - clicked_at < self.prompt_hide_wait_seconds:
+                        continue
+                    return result("unrecognizedPrompt", unrecognized={
+                        "why": "the save prompt stayed open after Do Not Save", "hwnd": clicked})
+                clicked = 0
+            if not candidates:
+                busy, unknown_since, unknown = False, 0.0, None
                 if time.monotonic() - last_post >= self.repost_close_seconds:
                     last_post = time.monotonic()
                     main = self.main_window()
                     if main and user32.PostMessageW(main, WM_CLOSE, 0, 0):
                         posts += 1
                         self._event("closeReposted", count=posts)
+                continue
+            try:
+                ran, found = self.desktop.try_call(self._answer_save_prompt, self.prompt_call_timeout_seconds,
+                                                   before, main_class)
+            except Exception as exc:  # a vanished window mid-check: look again
+                ran, found = True, {"unrecognized": None, "why": type(exc).__name__}
+            if not ran:
+                busy = True
+                click_may_land = click_may_land or found == "started"
+                continue
+            busy = False
+            if found and "answered" in found:
+                answered.append(found["answered"])
+                self._event("savePromptAnswered", **found["answered"])
+                unknown_since, unknown = 0.0, None
+                clicked, clicked_at = found["hwnd"], time.monotonic()
+                if len(answered) >= self.max_prompt_answers:
+                    return result("tooManyPrompts")
+                last_post = clicked_at  # the answer resumes the close: give it a moment
+                deadline = last_post + timeout
+                continue
+            if found and "unrecognized" in found:
+                unknown = found
+                unknown_since = unknown_since or time.monotonic()
+                if time.monotonic() - unknown_since >= self.unknown_prompt_grace_seconds:
+                    return result("unrecognizedPrompt", unrecognized=found)
+            else:
+                unknown_since, unknown = 0.0, None
 
     def close(self, *, force: bool, timeout_seconds: float | None = None, reason: str = "requested",
               restore: bool = True) -> dict[str, Any]:
@@ -968,17 +1026,20 @@ class HiddenSession:
             if process.running():
                 main = self.main_window()
                 main_class = _class(main) if main else ""
-                retry = time.monotonic() - self._close_posted_at < 600 and self._close_before is not None
+                retry = time.monotonic() - self._close_posted_at < 600 and self._close_appeared is not None
                 if force and retry:
                     # An earlier close already waited on a prompt: do not wait again.
                     timeout = min(timeout, 5)
-                # Windows shown before the first WM_CLOSE are not prompts it raised (a
-                # hidden window that CSP shows again for the prompt still counts as new).
+                # Windows shown now are not prompts this WM_CLOSE raises (a hidden
+                # window that CSP shows again for a prompt still counts as new).  On a
+                # retry, the windows that appeared after the earlier WM_CLOSE still
+                # count as new; anything opened since then does not.
+                visible = {hwnd for hwnd in self.desktop.windows() if user32.IsWindowVisible(hwnd)} if main else set()
                 if retry:
-                    before = set(self._close_before or ())
+                    before = visible - set(self._close_appeared or ())
                 else:
-                    before = {hwnd for hwnd in self.desktop.windows() if user32.IsWindowVisible(hwnd)} if main else set()
-                    self._close_before = before
+                    before = visible
+                    self._close_appeared = set()
                 # PostMessage reaches a window on another desktop of the same session.
                 posted = bool(main and user32.PostMessageW(main, WM_CLOSE, 0, 0))
                 waited: dict[str, Any] = {"outcome": "notPosted", "answered": []}
@@ -1004,6 +1065,7 @@ class HiddenSession:
                             "savePromptsAnswered": answered,
                             "closeMessages": waited.get("closeMessages", 0),
                             "unrecognized": waited.get("unrecognized"),
+                            "clickMayStillLand": bool(waited.get("clickMayStillLand")),
                             "visibleWindows": self.visible_windows(),
                         }
                     process.terminate_tree()
@@ -1440,7 +1502,10 @@ class HiddenHooks:
 
         In the Text tool the focus is CSP's main window itself; in CSP's own dialogs
         it is a field inside them.  A standard #32770 dialog (a file dialog) never
-        qualifies: paths go through csp_native_file_dialog only.
+        qualifies: paths go through csp_native_file_dialog only.  A top-level window
+        that holds the focus itself qualifies only as the main window or the New
+        dialog, the two windows generic input may address, so a prompt's
+        custom-drawn buttons never receive characters.
         """
         focus = int(user32.GetFocus() or 0)
         if not focus or _pid_of(focus) != self.pid:
@@ -1448,6 +1513,12 @@ class HiddenHooks:
         root = int(user32.GetAncestor(focus, 2) or 0) or focus  # GA_ROOT
         if _class(root) == "#32770" or _class(focus) == "#32770" or not _CSP_CLASS.match(_class(root)):
             return 0
+        if focus == root:
+            main = self.session.main_window()
+            new_dialog = bool(main and _class(focus) == _class(main) + CSP_DIALOG_CLASS_SUFFIX
+                              and _title(focus) == "New")
+            if focus != main and not new_dialog:
+                return 0
         return focus
 
     def type_text(self, text: str, cancel_event: threading.Event | None = None) -> int:

@@ -123,8 +123,8 @@ class HiddenSessionTests(unittest.TestCase):
                                    processes=lambda: list(self.processes), process_factory=factory)
         session.main_window = lambda: 77  # type: ignore[method-assign]
         session.tree_wait_seconds = 0
-        # The fake CSP either exits at WM_CLOSE or never does: no need to wait for it.
-        session.close_timeout_seconds = 0
+        # The fake CSP either exits at WM_CLOSE or never does: a short wait will do.
+        session.close_timeout_seconds = 0.3
         return session
 
     def test_start_refuses_while_any_csp_process_exists(self) -> None:
@@ -386,6 +386,21 @@ class PostedInputTests(unittest.TestCase):
             win.send_unicode_text("abc")
         self.assertEqual(self.posted, [])
 
+    def test_a_dialog_holding_the_focus_itself_takes_text_only_if_it_is_new(self) -> None:
+        dialog = MAIN_CLASS + hb.CSP_DIALOG_CLASS_SUFFIX
+        hb.user32.GetFocus.return_value = 300
+        for title, allowed in (("CLIP STUDIO PAINT EX", False), ("New", True)):
+            self.posted.clear()
+            class_patch, pid_patch = self.focus_on({100: MAIN_CLASS, 300: dialog}, root=300)
+            with self.subTest(title=title), class_patch, pid_patch, patch.object(hb, "_title", return_value=title):
+                if allowed:
+                    win.send_unicode_text("a")
+                    self.assertEqual(self.posted, [(300, hb.WM_CHAR, ord("a"), 1)])
+                else:
+                    with self.assertRaises(BridgeError):
+                        win.send_unicode_text("a")
+                    self.assertEqual(self.posted, [])
+
     def test_text_stops_when_the_focus_moves(self) -> None:
         main_class = "742DEA58-ED6B-4402-BC11-20DFC6D08040"
         # The first reading picks the target, then one reading before each character.
@@ -486,7 +501,8 @@ class SavePromptRecognitionTests(unittest.TestCase):
 
     def test_typed_text_check(self) -> None:
         hb.check_typed_text("Ab \u30c6\u30b9\u30c8 \u00e9 ~")
-        for text in ("a\rb", "\t", "\x7f", "\x85", "\U0001F600", "\ud800"):
+        for text in ("a\rb", "\t", "\x7f", "\x85", "\U0001F600", "\ud800", "\u2028", "\u2029", "\u200f",
+                     "\ufeff", "\uffff", "\ue000"):
             with self.subTest(text=repr(text)), self.assertRaises(BridgeError) as raised:
                 hb.check_typed_text(text)
             self.assertEqual(raised.exception.code, "E_CAPABILITY_UNAVAILABLE")
@@ -498,14 +514,16 @@ class PromptDesktop(FakeDesktop):
     def __init__(self, session_test: "SavePromptCloseTests") -> None:
         super().__init__()
         self.test = session_test
-        self.busy = False
+        self.busy: bool | str = False
+        self.calls = 0
 
     def windows(self) -> list[int]:
         return self.test.windows()
 
     def try_call(self, function, timeout, *args):
+        self.calls += 1
         if self.busy:
-            return False, None
+            return False, ("started" if self.busy == "started" else None)
         return True, function(*args)
 
 
@@ -540,12 +558,21 @@ class SavePromptCloseTests(unittest.TestCase):
         return len(buffer.value)
 
     def windows(self) -> list[int]:
+        if self.hide_reads:
+            # A prompt that was answered goes away before the next one shows.
+            self.hide_reads -= 1
+            return [77]
+        if self.prompt_override is not None:
+            return [77] + ([self.PROMPT] if self.prompt_override else [])
         shown = self.closes or self.prompt_shown_before
         return [77] + ([self.PROMPT] if shown and self.process.alive and self.prompts_left else [])
 
     def make(self, prompts: int = 1):
         self.guard = FakeGuard()
         self.prompts_left = prompts
+        self.hide_reads = 0
+        self.hide_after_click = 1
+        self.prompt_override: bool | None = None
         self.desktop = PromptDesktop(self)
         test = self
 
@@ -567,6 +594,7 @@ class SavePromptCloseTests(unittest.TestCase):
         def click(hwnd, x, y):
             test.clicks.append((hwnd, x, y))
             test.prompts_left -= 1
+            test.hide_reads = test.hide_after_click
             if not test.prompts_left:
                 test.process.alive = False
 
@@ -603,7 +631,10 @@ class SavePromptCloseTests(unittest.TestCase):
         self.assertEqual(report["reason"], "CSP shows a window the session does not answer at close")
         self.assertEqual(self.clicks, [])
         self.assertEqual(session.state, "running")
+        # The retry still counts that window as raised by the close: no 5-second wait.
+        started = time.monotonic()
         report = session.close(force=True, timeout_seconds=30)
+        self.assertLess(time.monotonic() - started, 4)
         self.assertTrue(report["closed"])
         self.assertTrue(self.process.terminated)
         self.assertEqual(self.guard.restores, 1)
@@ -681,16 +712,95 @@ class SavePromptCloseTests(unittest.TestCase):
         self.assertEqual(self.closes, [77])
         session.close(force=True, timeout_seconds=0)
 
-    def test_a_busy_worker_falls_back_to_ending_csp_when_forced(self) -> None:
+    def test_a_busy_worker_with_a_prompt_open_falls_back_to_ending_csp_when_forced(self) -> None:
         session = self.make()
         self.desktop.busy = True
-        report = session.close(force=False, timeout_seconds=2)
+        report = session.close(force=False, timeout_seconds=0.5)
         self.assertFalse(report["closed"])
         self.assertIn("worker is busy", report["reason"])
-        report = session.close(force=True, timeout_seconds=2)
+        self.assertFalse(report["clickMayStillLand"])
+        report = session.close(force=True, timeout_seconds=0.5)
         self.assertTrue(report["closed"])
         self.assertTrue(self.process.terminated)
         self.assertEqual(self.clicks, [])
+
+    def test_a_check_still_running_on_the_worker_is_reported(self) -> None:
+        session = self.make()
+        self.desktop.busy = "started"
+        report = session.close(force=False, timeout_seconds=0.5)
+        self.assertFalse(report["closed"])
+        self.assertTrue(report["clickMayStillLand"])
+        session.close(force=True, timeout_seconds=0)
+
+    def test_a_busy_worker_does_not_matter_when_no_window_shows(self) -> None:
+        session = self.make(prompts=0)
+        session.repost_close_seconds = 0
+        self.desktop.busy = True
+        self.exit_on_close_message(2)
+        report = session.close(force=False, timeout_seconds=2)
+        self.assertTrue(report["closed"])
+        self.assertEqual(report["exitCode"], 0)
+        self.assertEqual(self.desktop.calls, 0)  # the worker was never asked
+        self.assertFalse(self.process.terminated)
+
+    def test_a_prompt_that_stays_open_after_the_click_is_not_clicked_again(self) -> None:
+        session = self.make(prompts=2)
+        self.hide_after_click = 0
+        session.prompt_hide_wait_seconds = 0.2
+        report = session.close(force=False, timeout_seconds=2)
+        self.assertFalse(report["closed"])
+        self.assertEqual(len(self.clicks), 1)
+        self.assertEqual(report["unrecognized"]["why"], "the save prompt stayed open after Do Not Save")
+        session.close(force=True, timeout_seconds=0)
+
+    def test_a_retry_ignores_windows_opened_after_the_first_close(self) -> None:
+        session = self.make()
+        self.prompt_override = False
+        report = session.close(force=False, timeout_seconds=0.3)
+        self.assertFalse(report["closed"])
+        # A window of the prompt's kind opened later by the caller, not by WM_CLOSE.
+        self.prompt_override = True
+        report = session.close(force=False, timeout_seconds=0.3)
+        self.assertFalse(report["closed"])
+        self.assertEqual(self.clicks, [])
+        session.close(force=True, timeout_seconds=0)
+
+    def test_a_retry_still_answers_a_prompt_the_first_close_raised(self) -> None:
+        session = self.make()
+        self.desktop.busy = True
+        report = session.close(force=False, timeout_seconds=0.3)
+        self.assertFalse(report["closed"])
+        self.desktop.busy = False
+        report = session.close(force=False, timeout_seconds=2)
+        self.assertTrue(report["closed"])
+        self.assertEqual(len(self.clicks), 1)
+
+    def test_the_click_is_posted_in_the_prompts_client_coordinates(self) -> None:
+        session = hb.HiddenSession(Path("CLIPStudioPaint.exe"), FakeDesktop(), FakeGuard())
+        mock = MagicMock()
+        posted = []
+        mock.PostMessageW.side_effect = lambda hwnd, message, wparam, lparam: posted.append(
+            (hwnd, message, wparam, lparam)) or 1
+
+        def to_client(hwnd, point_ref):
+            point = point_ref._obj
+            point.x, point.y = point.x - 1117, point.y - 427
+            return 1
+
+        mock.ScreenToClient.side_effect = to_client
+        mock.AttachThreadInput.return_value = 1
+        with (
+            patch.object(hb, "user32", mock),
+            patch.object(hb, "_thread_of", return_value=7),
+            patch.object(hb.time, "sleep"),
+        ):
+            session._post_click(self.PROMPT, 1117 + 180, 427 + 85)
+        lparam = (85 << 16) | 180
+        self.assertEqual(posted, [(self.PROMPT, hb.WM_MOUSEMOVE, 0, lparam),
+                                  (self.PROMPT, hb.WM_LBUTTONDOWN, hb.MK_LBUTTON, lparam),
+                                  (self.PROMPT, hb.WM_LBUTTONUP, 0, lparam)])
+        attach_calls = [call.args for call in mock.AttachThreadInput.call_args_list]
+        self.assertEqual([args[1:] for args in attach_calls], [(7, True), (7, False)])
 
 
 class TryCallTests(unittest.TestCase):
@@ -717,6 +827,12 @@ class TryCallTests(unittest.TestCase):
     def test_a_free_worker_runs_the_call(self) -> None:
         desktop = self.make_worker()
         self.assertEqual(desktop.try_call(lambda a, b: a + b, 2, 40, 2), (True, 42))
+
+    def test_a_slow_call_that_started_is_reported_as_started(self) -> None:
+        desktop = self.make_worker()
+        release = threading.Event()
+        self.assertEqual(desktop.try_call(release.wait, 0.05, 5), (False, "started"))
+        release.set()
 
     def test_a_busy_worker_abandons_the_call(self) -> None:
         desktop = self.make_worker()

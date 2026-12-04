@@ -3070,7 +3070,7 @@ class CspController:
             if self.settings.hidden:
                 from .hidden_backend import check_typed_text
 
-                check_typed_text(text)
+                check_typed_text(text, stage="validation")
             normalized = {"text": text}
             metadata["description"] = "Type the exact Unicode text into the currently focused CSP field."
         elif identifier == "csp_navigation_key":
